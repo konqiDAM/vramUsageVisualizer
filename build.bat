@@ -6,6 +6,8 @@ cd /d "%~dp0"
 
 rem Use this user's cargo if it isn't already on PATH.
 if not defined CARGO set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+where cargo >nul 2>&1
+if errorlevel 1 for /d %%U in ("%SystemDrive%\Users\*") do if exist "%%~fU\.cargo\bin\cargo.exe" set "PATH=%%~fU\.cargo\bin;%PATH%"
 
 set "VCVARS="
 

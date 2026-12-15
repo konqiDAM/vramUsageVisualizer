@@ -42,6 +42,10 @@ APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
 - Source files must be **UTF-8** (they contain Σ, —, emoji). If writing files from
   Python on Windows, pass `encoding="utf-8"` explicitly — Python's default cp1252
   on Windows corrupts them and rustc rejects them.
+- **Keep eframe on the `glow` backend** (see Cargo.toml). The default `wgpu`/D3D12
+  backend reserves ~2.5x more system RAM (~400 MB private vs ~150 MB for the same
+  window, measured on an RTX 3090 + RX 5700 XT machine). Don't re-enable eframe's
+  default features without re-measuring.
 - Keep FFI structs `#[repr(C)]` with fields sized for x86_64 (`usize` for
   ULONG_PTR). Set the `cb`/`dw_size` size fields from `size_of` at runtime.
 - UI rows use fixed widths (`NAME_W`, `PID_W`, `MEM_W`) and `ROW_H`; sort state is

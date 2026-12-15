@@ -6,7 +6,9 @@ description = "Lightweight real-time per-process VRAM viewer for Windows"
 license = "MIT"
 
 [dependencies]
-eframe = "0.38"
+# glow (OpenGL) backend instead of the default wgpu/D3D12: ~3x less system RAM
+# (measured: ~135 MB private vs ~400 MB for an otherwise empty window)
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links", "system_fonts", "x11", "wayland", "web_screen_reader"] }
 
 [build-dependencies]
 winres = "0.1"
