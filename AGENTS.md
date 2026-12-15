@@ -1,0 +1,56 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in this repository.
+
+## What this is
+
+**VRAM Usage Visualizer** — a lightweight, real-time, per-process GPU/RAM viewer
+for Windows. Single-window desktop app, target binary size kept small (~8 MB).
+
+- Repo: https://github.com/konqiDAM/vramUsageVisualizer
+
+## Build (Windows, MSVC)
+
+```bat
+build.bat            :: calls vcvars64 (VS 2022 BuildTools), then cargo build --release
+```
+
+- **Do not build from Git Bash directly** — Git's `/usr/bin/link.exe` (GNU coreutils)
+  shadows the MSVC linker and every build script fails with "linker `link.exe` not
+  found". Always go through `build.bat` (or set PATH to only cargo + system32).
+- Output: `target/release/vram-usage-visualizer.exe`
+- `--once` CLI flag prints a single sorted snapshot to stdout and exits (useful for
+  headless verification without opening a window).
+
+## Architecture
+
+Tiny by design. Only dependency: `eframe` (egui). **No other crates** — all Windows
+APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
+
+| File | Role |
+|---|---|
+| `src/main.rs` | App state, tab switching (GPU / RAM), tables, sorting, refresh loop (~1 s) |
+| `src/pdh.rs` | Per-process VRAM via PDH counters `\GPU Process Memory(*)\...` (works for all GPU vendors) |
+| `src/nvsmi.rs` | NVIDIA-only extras (util %, temp) by shelling out to `nvidia-smi` |
+| `src/ram.rs` | System RAM per process via Toolhelp32 snapshot + psapi `GetProcessMemoryInfo`; totals via `GlobalMemoryStatusEx` |
+| `build.rs` | Embeds `assets/app.ico` into the exe via `winres` |
+| `assets/make_icon.py` | Regenerates the .ico (PIL) |
+
+## Conventions
+
+- Source files must be **UTF-8** (they contain Σ, —, emoji). If writing files from
+  Python on this machine, pass `encoding="utf-8"` explicitly — the default cp1252
+  corrupts them and rustc rejects them.
+- Keep FFI structs `#[repr(C)]` with fields sized for x86_64 (`usize` for
+  ULONG_PTR). Set the `cb`/`dw_size` size fields from `size_of` at runtime.
+- UI rows use fixed widths (`NAME_W`, `PID_W`, `MEM_W`) and `ROW_H`; sort state is
+  per-tab (`sort_key`/`desc` for GPU, `ram_sort`/`ram_desc` for RAM) — keep them
+  independent when adding columns.
+- Graceful degradation: missing nvidia-smi or a PDH error must never crash the app;
+  show the error as a colored label instead.
+
+## Workflow
+
+- Commit with clear messages; push to `main` when asked.
+- No test framework — verify with `vram-usage-visualizer.exe --once` and by
+  launching the GUI and watching the refresh loop.
