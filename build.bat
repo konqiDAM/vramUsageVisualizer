@@ -1,10 +1,41 @@
 @echo off
-rem Build helper: sets up the MSVC environment (VS 2022 BuildTools) then builds.
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
-if errorlevel 1 (
-    echo vcvars64.bat failed - is VS Build Tools 2022 installed? >&2
+setlocal EnableDelayedExpansion
+rem Build helper: locates the MSVC toolchain (any VS 2022 edition / install)
+rem and builds this crate in release mode. Portable: no user names, no repo paths.
+cd /d "%~dp0"
+
+rem Use this user's cargo if it isn't already on PATH.
+if not defined CARGO set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+
+set "VCVARS="
+
+rem --- 1) Preferred: vswhere (covers custom install locations/editions) ---
+set "VSWHERE=C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" if defined ProgramFiles set "VSWHERE=%ProgramFiles%\Microsoft Visual Studio\Installer\vswhere.exe"
+if exist "%VSWHERE%" (
+    for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+)
+if defined VSROOT if exist "!VSROOT!\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=!VSROOT!\VC\Auxiliary\Build\vcvars64.bat"
+
+rem --- 2) Fallback: scan standard locations of every 2022 edition ---
+if not defined VCVARS for %%P in ("C:\Program Files (x86)" "C:\Program Files") do for %%E in ("BuildTools" "Community" "Professional" "Enterprise") do (
+    if not defined VCVARS if exist "%%~P\Microsoft Visual Studio\2022\%%~E\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%~P\Microsoft Visual Studio\2022\%%~E\VC\Auxiliary\Build\vcvars64.bat"
+)
+
+if not defined VCVARS (
+    echo Could not find the MSVC toolchain. Install "Desktop development with C++" -^>
+    echo   Visual Studio 2022 Build Tools: https://visualstudio.microsoft.com/visual-cpp-build-tools/ >&2
     exit /b 1
 )
-cd /d C:\git\vramViewer
-set PATH=C:\Users\void\.cargo\bin;%PATH%
+
+call "!VCVARS!" >nul 2>&1
+if errorlevel 1 (
+    echo vcvars64.bat failed: "!VCVARS!" >&2
+    exit /b 1
+)
+where cargo >nul 2>&1
+if errorlevel 1 (
+    echo cargo not found on PATH - install Rust via https://rustup.rs >&2
+    exit /b 1
+)
 cargo build --release %*

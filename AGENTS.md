@@ -17,7 +17,8 @@ build.bat            :: calls vcvars64 (VS 2022 BuildTools), then cargo build --
 
 - **Do not build from Git Bash directly** — Git's `/usr/bin/link.exe` (GNU coreutils)
   shadows the MSVC linker and every build script fails with "linker `link.exe` not
-  found". Always go through `build.bat` (or set PATH to only cargo + system32).
+  found". Always go through `build.bat` (it locates VS via vswhere and works for any
+  user/machine), or build from a "Developer Command Prompt for VS 2022".
 - Output: `target/release/vram-usage-visualizer.exe`
 - `--once` CLI flag prints a single sorted snapshot to stdout and exits (useful for
   headless verification without opening a window).
@@ -39,8 +40,8 @@ APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
 ## Conventions
 
 - Source files must be **UTF-8** (they contain Σ, —, emoji). If writing files from
-  Python on this machine, pass `encoding="utf-8"` explicitly — the default cp1252
-  corrupts them and rustc rejects them.
+  Python on Windows, pass `encoding="utf-8"` explicitly — Python's default cp1252
+  on Windows corrupts them and rustc rejects them.
 - Keep FFI structs `#[repr(C)]` with fields sized for x86_64 (`usize` for
   ULONG_PTR). Set the `cb`/`dw_size` size fields from `size_of` at runtime.
 - UI rows use fixed widths (`NAME_W`, `PID_W`, `MEM_W`) and `ROW_H`; sort state is
@@ -54,3 +55,6 @@ APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
 - Commit with clear messages; push to `main` when asked.
 - No test framework — verify with `vram-usage-visualizer.exe --once` and by
   launching the GUI and watching the refresh loop.
+- **Releasing**: bump `version` in `Cargo.toml` and push to `main` — CI cuts the
+  `vX.Y.Z` tag, builds on `windows-latest`, and attaches the exe to a GitHub
+  Release (see `.github/workflows/build.yml`).

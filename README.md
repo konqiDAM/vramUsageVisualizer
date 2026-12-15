@@ -18,7 +18,22 @@ what?"* — so you know what to close before loading a big model.
   temperature
 - 1-second refresh, tiny footprint
 
+## Install
+
+Download `vram-usage-visualizer.exe` from the
+[latest release](https://github.com/konqiDAM/vramUsageVisualizer/releases/latest)
+and run it. No installer, no dependencies.
+
 ## Build & run
+
+Requires the Rust toolchain and the MSVC linker (Visual Studio 2022 Build
+Tools with "Desktop development with C++").
+
+```bat
+build.bat            :: locates VS automatically, then cargo build --release
+```
+
+or, from a "Developer Command Prompt for VS 2022":
 
 ```powershell
 cargo run --release
