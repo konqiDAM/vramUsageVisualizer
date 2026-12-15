@@ -30,38 +30,61 @@ jobs:
           path: dist/vram-usage-visualizer.exe
 
   # When Cargo.toml's version changes on main, cut the matching vX.Y.Z tag.
+  # NOTE: we do NOT rely on the tag push re-triggering this workflow — pushes
+  # made with GITHUB_TOKEN do not start new workflow runs. The release job below
+  # consumes the tag output directly instead.
   autotag:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Tag if version changed
+      - id: ver
         shell: bash
         run: |
           VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
           TAG="v$VER"
           if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "tag $TAG already exists, nothing to do"
+            echo "tag $TAG already exists"
+            echo "tag=" >> "$GITHUB_OUTPUT"
           else
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git tag -a "$TAG" -m "Release $TAG"
             git push origin "$TAG"
             echo "created tag $TAG"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           fi
 
-  # Publishing happens on the tag push: attach the built exe to a GitHub Release.
+  # Publish a GitHub Release whenever there is a tag to publish:
+  # either this run was triggered by a v* tag push, or autotag just created one.
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
+    needs: [build, autotag]
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/v') || needs.autotag.outputs.tag != '')
+    runs-on: ubuntu-latest
     steps:
+      - id: tagname
+        shell: bash
+        run: |
+          REF="${{ github.ref }}"
+          if [[ "$REF" == refs/tags/* ]]; then
+            echo "tag=${REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ needs.autotag.outputs.tag }}" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: vram-usage-visualizer-windows-x64
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tagname.outputs.tag }}
+          name: ${{ steps.tagname.outputs.tag }}
           files: vram-usage-visualizer.exe
           generate_release_notes: true
+          fail_on_unmatched_files: true
