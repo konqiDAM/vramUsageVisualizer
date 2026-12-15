@@ -95,12 +95,13 @@ fn wide_to_string(buf: &[u16]) -> String {
 
 /// One entry per running process. Processes we can't open (e.g. some
 /// protected system ones) contribute zeros rather than being skipped.
-pub fn process_ram() -> Vec<ProcRam> {
-    let mut out = Vec::new();
+pub fn process_ram_into(out: &mut Vec<ProcRam>) {
+    out.clear();
+    out.reserve(512);
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap as isize == -1 || snap.is_null() {
-            return out;
+            return;
         }
         let mut pe: ProcessEntry32W = std::mem::zeroed();
         pe.dw_size = size_of::<ProcessEntry32W>() as u32;
@@ -130,7 +131,6 @@ pub fn process_ram() -> Vec<ProcRam> {
         }
         CloseHandle(snap);
     }
-    out
 }
 
 pub fn system_memory() -> Option<SystemMemory> {

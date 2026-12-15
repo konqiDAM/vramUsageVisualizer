@@ -10,11 +10,15 @@
 mod nvsmi;
 mod pdh;
 mod ram;
+mod memutil;
 
 use eframe::egui;
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_millis(1000);
+const UNFOCUSED_REFRESH: Duration = Duration::from_millis(4000);
+const NV_OK_PERIOD: Duration = Duration::from_secs(2);
+const NV_FAIL_BACKOFF: Duration = Duration::from_secs(30);
 const ROW_H: f32 = 22.0;
 const NAME_W: f32 = 300.0;
 const PID_W: f32 = 70.0;
@@ -44,10 +48,13 @@ fn main() -> eframe::Result<()> {
         let nv2 = nv.clone();
         std::thread::spawn(move || loop {
             let s = nvsmi::query();
+            let failed = s.err.is_some();
             if let Ok(mut g) = nv2.lock() {
                 *g = s;
             }
-            std::thread::sleep(Duration::from_secs(2));
+            // Back off when nvidia-smi is missing/failing: graceful degradation
+            // must not mean spawning a doomed process every 2 s forever.
+            std::thread::sleep(if failed { NV_FAIL_BACKOFF } else { NV_OK_PERIOD });
         });
     }
 
@@ -73,7 +80,8 @@ fn console_snapshot() -> eframe::Result<()> {
     if let Some(e) = c.error() {
         eprintln!("PDH error: {e}");
     }
-    let names = pdh::process_snapshot();
+    let mut names = std::collections::HashMap::new();
+    pdh::process_snapshot_into(&mut names);
     let mut rows = c.rows();
     for r in rows.iter_mut() {
         if let Some(pid) = r.pid {
@@ -150,6 +158,10 @@ struct App {
     collector: pdh::Collector,
     names: std::collections::HashMap<u32, String>,
     nv: std::sync::Arc<std::sync::Mutex<nvsmi::NvState>>,
+    nv_cached: nvsmi::NvState,
+    nv_checked: Instant,
+    gpu_buf: Vec<pdh::Row>,
+    ram_buf: Vec<ram::ProcRam>,
     rows: Vec<ViewRow>,
     total: u64,
     filter: String,
@@ -171,7 +183,11 @@ impl App {
             collector: pdh::Collector::new(),
             names: std::collections::HashMap::new(),
             nv,
-            rows: Vec::new(),
+            nv_cached: nvsmi::NvState::default(),
+            nv_checked: Instant::now(),
+            gpu_buf: Vec::with_capacity(512),
+            ram_buf: Vec::with_capacity(512),
+            rows: Vec::with_capacity(512),
             total: 0,
             filter: String::new(),
             sort_key: SortKey::Dedicated,
@@ -179,7 +195,7 @@ impl App {
             paused: false,
             next: Instant::now(),
             tab: Tab::Gpu,
-            ram_rows: Vec::new(),
+            ram_rows: Vec::with_capacity(256),
             ram_total: 0,
             sysmem: None,
             ram_sort: RamSortKey::Private,
@@ -189,46 +205,51 @@ impl App {
 
     fn refresh(&mut self) {
         self.collector.collect();
-        self.names = pdh::process_snapshot();
-        let filter = self.filter.to_lowercase();
-        let mut rows: Vec<ViewRow> = self
-            .collector
-            .rows()
-            .into_iter()
-            .filter(|r| {
-                filter.is_empty()
-                    || r.label.to_lowercase().contains(&filter)
-                    || r.pid.map(|p| p.to_string()).unwrap_or_default().contains(&filter)
-            })
-            .map(|r| {
-                let alive = r.pid.map(|p| self.names.contains_key(&p)).unwrap_or(false);
-                let name = r.pid
-                    .and_then(|p| self.names.get(&p).cloned())
-                    .unwrap_or_else(|| r.label.clone());
-                ViewRow { pid: r.pid, name, ded: r.dedicated, sha: r.shared, alive }
-            })
-            .collect();
+        // Reuse the pid->name map in place instead of building a fresh
+        // HashMap<u32, String> (N Strings + table) every tick.
+        pdh::process_snapshot_into(&mut self.names);
+        // Filter is folded case-insensitively during comparison (memutil);
+        // no per-tick lowercased copy is allocated.
+        let filter = self.filter.as_str();
+        self.collector.rows_into(&mut self.gpu_buf);
+        self.rows.clear();
+        self.rows.extend(self.gpu_buf.iter().filter(|r| {
+            filter.is_empty()
+                || memutil::contains_ci(&r.label, filter)
+                || memutil::pid_contains(r.pid, filter)
+        }).map(|r| {
+            let alive = r.pid.map(|p| self.names.contains_key(&p)).unwrap_or(false);
+            let name = r.pid
+                .and_then(|p| self.names.get(&p).cloned())
+                .unwrap_or_else(|| r.label.clone());
+            ViewRow { pid: r.pid, name, ded: r.dedicated, sha: r.shared, alive }
+        }));
         let desc = self.desc;
         let key = self.sort_key;
-        rows.sort_by(|a, b| {
+        self.rows.sort_by(|a, b| {
             let o = match key {
-                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Name => memutil::ci_cmp(&a.name, &b.name),
                 SortKey::Pid => a.pid.cmp(&b.pid),
                 SortKey::Dedicated => a.ded.cmp(&b.ded),
                 SortKey::Shared => a.sha.cmp(&b.sha),
             };
             if desc { o.reverse() } else { o }
         });
-        self.total = rows.iter().map(|r| r.ded).sum();
-        self.rows = rows;
+        self.total = self.rows.iter().map(|r| r.ded).sum();
 
         // --- RAM tab: group processes by exe name ---
+        // RAM enumeration only matters while the RAM tab is on screen; a tab
+        // switch forces an immediate refresh (see ui()), so it costs ~1 frame.
+        if self.tab != Tab::Ram {
+            return;
+        }
         self.sysmem = ram::system_memory();
+        ram::process_ram_into(&mut self.ram_buf);
         let mut groups: std::collections::BTreeMap<String, RamRow> = std::collections::BTreeMap::new();
-        for pr in ram::process_ram() {
+        for pr in self.ram_buf.iter() {
             if !filter.is_empty()
-                && !pr.name.to_lowercase().contains(&filter)
-                && !pr.pid.to_string().contains(&filter)
+                && !memutil::contains_ci(&pr.name, filter)
+                && !memutil::pid_contains(Some(pr.pid), filter)
             {
                 continue;
             }
@@ -249,7 +270,7 @@ impl App {
         let rkey = self.ram_sort;
         rrows.sort_by(|a, b| {
             let o = match rkey {
-                RamSortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                RamSortKey::Name => memutil::ci_cmp(&a.name, &b.name),
                 RamSortKey::Count => a.count.cmp(&b.count),
                 RamSortKey::Private => a.private.cmp(&b.private),
                 RamSortKey::Working => a.working_set.cmp(&b.working_set),
@@ -263,13 +284,26 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(false));
+        // Back off the tick when the window is unfocused: a mirror nobody is
+        // watching should not page-fault N strings a second. The status bar
+        // reports the effective interval, so honesty is preserved.
+        let interval = if focused { REFRESH } else { UNFOCUSED_REFRESH };
         if !self.paused && Instant::now() >= self.next {
             self.refresh();
-            self.next = Instant::now() + REFRESH;
+            self.next = Instant::now() + interval;
         }
         if !self.paused {
             let wait = self.next.saturating_duration_since(Instant::now());
             ui.ctx().request_repaint_after(wait);
+        }
+        // NVIDIA line cached at the table cadence; previously this took a
+        // Mutex lock and cloned the whole NvState on every repaint frame.
+        if !self.paused && self.nv_checked.elapsed() >= interval {
+            self.nv_checked = Instant::now();
+            if let Ok(g) = self.nv.lock() {
+                self.nv_cached = g.clone();
+            }
         }
 
         // ---- top bar ----
@@ -280,6 +314,8 @@ impl eframe::App for App {
                 for (t, label) in [(Tab::Gpu, "\u{1F3AE} VRAM"), (Tab::Ram, "\u{1F9E0} RAM")] {
                     if ui.selectable_label(self.tab == t, label).clicked() {
                         self.tab = t;
+                        // RAM data is gated to the visible tab; refresh on switch.
+                        self.next = Instant::now();
                     }
                 }
                 ui.separator();
@@ -306,7 +342,7 @@ impl eframe::App for App {
                 }
             });
             // NVIDIA summary line (if available)
-            let nv = self.nv.lock().unwrap().clone();
+            let nv = &self.nv_cached;
             if !nv.gpus.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     for g in &nv.gpus {
@@ -323,7 +359,7 @@ impl eframe::App for App {
         // ---- bottom status ----
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if let Some(e) = &self.nv.lock().unwrap().err {
+                if let Some(e) = &self.nv_cached.err {
                     ui.colored_label(egui::Color32::GRAY, format!("nvidia-smi: {e}"));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -331,7 +367,8 @@ impl eframe::App for App {
                         Tab::Gpu => "Windows PDH GPU Process Memory",
                         Tab::Ram => "Toolhelp32 + psapi",
                     };
-                    ui.label(format!("refresh: {} ms · source: {src}", REFRESH.as_millis()));
+                    let unfoc = if focused { "" } else { " · unfocused" };
+                    ui.label(format!("refresh: {} ms{unfoc} · source: {src}", interval.as_millis()));
                 });
             });
         });

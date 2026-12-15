@@ -27,9 +27,7 @@ pub fn query() -> NvState {
         "--format=csv,noheader,nounits",
     ]);
     #[cfg(windows)]
-    unsafe {
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     match cmd.output() {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout).into_owned();

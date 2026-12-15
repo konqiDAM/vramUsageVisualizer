@@ -110,21 +110,21 @@ fn parse_instance(inst: &str) -> (Option<u32>, String) {
     (None, inst.to_string())
 }
 
-fn instance_of(path: &str) -> String {
+fn instance_of(path: &str) -> &str {
     // path shape: \GPU Process Memory(<instance>)\<counter>
+    // Borrowed slice: zero allocation per path (was 1 String per instance per sync).
     match path.find('(') {
         Some(a) => match path[a..].find(')') {
-            Some(b) => path[a + 1..a + b].to_string(),
-            None => String::new(),
+            Some(b) => &path[a + 1..a + b],
+            None => "",
         },
-        None => String::new(),
+        None => "",
     }
 }
 
 struct Entry {
     ded: H,
     sha: H,
-    inst: String,
     pid: Option<u32>,
     label: String,
     ded_val: u64,
@@ -185,7 +185,11 @@ impl Collector {
                 Ok(paths) => {
                     for p in paths {
                         let inst = instance_of(&p);
-                        if inst.is_empty() {
+                        // Skip tracked instances BEFORE the FFI layer: the old code
+                        // registered a counter handle here only to remove it again
+                        // in the post-pass - 2 wide() Vecs + 2 FFI calls per
+                        // instance per sync, for zero behavioral change.
+                        if inst.is_empty() || self.entries.contains_key(inst) {
                             continue;
                         }
                         let mut h: H = std::ptr::null_mut();
@@ -194,7 +198,7 @@ impl Collector {
                         if st != 0 {
                             continue; // instance may have vanished already
                         }
-                        found.push((inst, if is_ded { h } else { std::ptr::null_mut() }, if is_ded { std::ptr::null_mut() } else { h }));
+                        found.push((inst.to_string(), if is_ded { h } else { std::ptr::null_mut() }, if is_ded { std::ptr::null_mut() } else { h }));
                     }
                 }
                 Err(e) => {
@@ -217,7 +221,6 @@ impl Collector {
             self.entries.insert(inst, Entry {
                 ded,
                 sha,
-                inst: String::new(),
                 label,
                 pid,
                 ded_val: 0,
@@ -285,6 +288,18 @@ impl Collector {
             shared: e.sha_val,
         }).collect()
     }
+
+    /// Fill a caller-owned buffer; capacity is retained across ticks.
+    pub fn rows_into(&self, out: &mut Vec<Row>) {
+        out.clear();
+        out.reserve(self.entries.len());
+        out.extend(self.entries.values().map(|e| Row {
+            pid: e.pid,
+            label: e.label.clone(),
+            dedicated: e.ded_val,
+            shared: e.sha_val,
+        }));
+    }
 }
 
 impl Drop for Collector {
@@ -313,8 +328,8 @@ struct ProcessEntry32 {
     sz_exe_file: [u16; 260],
 }
 
-pub fn process_snapshot() -> HashMap<u32, String> {
-    let mut map = HashMap::new();
+pub fn process_snapshot_into(out: &mut HashMap<u32, String>) {
+    out.clear();
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> H;
@@ -326,17 +341,17 @@ pub fn process_snapshot() -> HashMap<u32, String> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || (snap as isize) == -1 {
-            return map;
+            return;
         }
         let mut e = ProcessEntry32 {
             dw_size: size_of::<ProcessEntry32>() as u32,
-            ..unsafe { std::mem::zeroed() }
+            ..std::mem::zeroed()
         };
         if Process32FirstW(snap, &mut e) != 0 {
             loop {
                 if e.th32_process_id != 0 {
                     let name: Vec<u16> = e.sz_exe_file.iter().take_while(|&&c| c != 0).copied().collect();
-                    map.insert(e.th32_process_id, String::from_utf16_lossy(&name));
+                    out.insert(e.th32_process_id, String::from_utf16_lossy(&name));
                 }
                 if Process32NextW(snap, &mut e) == 0 {
                     break;
@@ -345,5 +360,4 @@ pub fn process_snapshot() -> HashMap<u32, String> {
         }
         CloseHandle(snap);
     }
-    map
 }
