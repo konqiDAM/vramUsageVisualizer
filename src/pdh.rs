@@ -198,7 +198,14 @@ impl Collector {
                         if st != 0 {
                             continue; // instance may have vanished already
                         }
-                        found.push((inst.to_string(), if is_ded { h } else { std::ptr::null_mut() }, if is_ded { std::ptr::null_mut() } else { h }));
+                        // Dedicated and Shared expand to the same instance names:
+                        // merge both handles into one entry instead of pushing a
+                        // second tuple that the post-pass would discard as a duplicate.
+                        if let Some((_, ded, sha)) = found.iter_mut().find(|(k, _, _)| k == inst) {
+                            if is_ded { *ded = h; } else { *sha = h; }
+                        } else {
+                            found.push((inst.to_string(), if is_ded { h } else { std::ptr::null_mut() }, if is_ded { std::ptr::null_mut() } else { h }));
+                        }
                     }
                 }
                 Err(e) => {
@@ -280,25 +287,39 @@ impl Collector {
         }
     }
 
+    /// PDH exposes one instance per process per adapter; aggregate instances
+    /// sharing a PID so each process appears once (like Task Manager).
+    fn fill_rows(&self, out: &mut Vec<Row>) {
+        out.clear();
+        out.reserve(self.entries.len());
+        let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(self.entries.len());
+        for e in self.entries.values() {
+            if let Some(pid) = e.pid {
+                if let Some(&i) = by_pid.get(&pid) {
+                    out[i].dedicated += e.ded_val;
+                    out[i].shared += e.sha_val;
+                    continue;
+                }
+                by_pid.insert(pid, out.len());
+            }
+            out.push(Row {
+                pid: e.pid,
+                label: e.label.clone(),
+                dedicated: e.ded_val,
+                shared: e.sha_val,
+            });
+        }
+    }
+
     pub fn rows(&self) -> Vec<Row> {
-        self.entries.values().map(|e| Row {
-            pid: e.pid,
-            label: e.label.clone(),
-            dedicated: e.ded_val,
-            shared: e.sha_val,
-        }).collect()
+        let mut out = Vec::new();
+        self.fill_rows(&mut out);
+        out
     }
 
     /// Fill a caller-owned buffer; capacity is retained across ticks.
     pub fn rows_into(&self, out: &mut Vec<Row>) {
-        out.clear();
-        out.reserve(self.entries.len());
-        out.extend(self.entries.values().map(|e| Row {
-            pid: e.pid,
-            label: e.label.clone(),
-            dedicated: e.ded_val,
-            shared: e.sha_val,
-        }));
+        self.fill_rows(out);
     }
 }
 

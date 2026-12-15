@@ -48,7 +48,7 @@ fn main() -> eframe::Result<()> {
         let nv2 = nv.clone();
         std::thread::spawn(move || loop {
             let s = nvsmi::query();
-            let failed = s.err.is_some();
+            let failed = s.err.is_some() || s.gpus.is_empty();
             if let Ok(mut g) = nv2.lock() {
                 *g = s;
             }
@@ -108,8 +108,8 @@ fn console_snapshot() -> eframe::Result<()> {
     if let Some(e) = &nv.err {
         println!("nvidia-smi: {e}");
     }
-    for g in &nv.gpus {
-        println!("GPU {}: {} - {}/{} MiB, util {}%, {} C", g.name, g.name, g.used_mib, g.total_mib, g.util_pct, g.temp_c);
+    for (i, g) in nv.gpus.iter().enumerate() {
+        println!("GPU {}: {} - {}/{} MiB, util {}%, {} C", i, g.name, g.used_mib, g.total_mib, g.util_pct, g.temp_c);
     }
     Ok(())
 }
