@@ -9,6 +9,7 @@
 
 mod nvsmi;
 mod pdh;
+mod ram;
 
 use eframe::egui;
 use std::time::{Duration, Instant};
@@ -122,6 +123,21 @@ fn fmt_bytes(n: u64) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey { Name, Pid, Dedicated, Shared }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab { Gpu, Ram }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RamSortKey { Name, Count, Private, Working }
+
+/// One row of the RAM tab: all processes sharing the same exe name, aggregated.
+struct RamRow {
+    name: String,
+    count: usize,
+    private: u64,
+    working_set: u64,
+    pids: Vec<u32>,
+}
+
 struct ViewRow {
     pid: Option<u32>,
     name: String,
@@ -141,6 +157,12 @@ struct App {
     desc: bool,
     paused: bool,
     next: Instant,
+    tab: Tab,
+    ram_rows: Vec<RamRow>,
+    ram_total: u64,
+    sysmem: Option<ram::SystemMemory>,
+    ram_sort: RamSortKey,
+    ram_desc: bool,
 }
 
 impl App {
@@ -156,6 +178,12 @@ impl App {
             desc: true,
             paused: false,
             next: Instant::now(),
+            tab: Tab::Gpu,
+            ram_rows: Vec::new(),
+            ram_total: 0,
+            sysmem: None,
+            ram_sort: RamSortKey::Private,
+            ram_desc: true,
         }
     }
 
@@ -193,6 +221,43 @@ impl App {
         });
         self.total = rows.iter().map(|r| r.ded).sum();
         self.rows = rows;
+
+        // --- RAM tab: group processes by exe name ---
+        self.sysmem = ram::system_memory();
+        let mut groups: std::collections::BTreeMap<String, RamRow> = std::collections::BTreeMap::new();
+        for pr in ram::process_ram() {
+            if !filter.is_empty()
+                && !pr.name.to_lowercase().contains(&filter)
+                && !pr.pid.to_string().contains(&filter)
+            {
+                continue;
+            }
+            let e = groups.entry(pr.name.to_lowercase()).or_insert_with(|| RamRow {
+                name: pr.name.clone(),
+                count: 0,
+                private: 0,
+                working_set: 0,
+                pids: Vec::new(),
+            });
+            e.count += 1;
+            e.private += pr.private;
+            e.working_set += pr.working_set;
+            e.pids.push(pr.pid);
+        }
+        let mut rrows: Vec<RamRow> = groups.into_values().collect();
+        let rdesc = self.ram_desc;
+        let rkey = self.ram_sort;
+        rrows.sort_by(|a, b| {
+            let o = match rkey {
+                RamSortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                RamSortKey::Count => a.count.cmp(&b.count),
+                RamSortKey::Private => a.private.cmp(&b.private),
+                RamSortKey::Working => a.working_set.cmp(&b.working_set),
+            };
+            if rdesc { o.reverse() } else { o }
+        });
+        self.ram_total = rrows.iter().map(|r| r.private).sum();
+        self.ram_rows = rrows;
     }
 }
 
@@ -212,6 +277,12 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("VRAM Usage Visualizer");
                 ui.separator();
+                for (t, label) in [(Tab::Gpu, "\u{1F3AE} VRAM"), (Tab::Ram, "\u{1F9E0} RAM")] {
+                    if ui.selectable_label(self.tab == t, label).clicked() {
+                        self.tab = t;
+                    }
+                }
+                ui.separator();
                 let pause_txt = if self.paused { "▶ Resume" } else { "⏸ Pause" };
                 if ui.button(pause_txt).clicked() {
                     self.paused = !self.paused;
@@ -221,8 +292,12 @@ impl eframe::App for App {
                     egui::TextEdit::singleline(&mut self.filter).hint_text("filter by name or pid…"),
                 );
                 ui.separator();
-                ui.strong(format!("Σ dedicated: {}", fmt_bytes(self.total)));
-                ui.label(format!("· {} processes", self.rows.len()));
+                let (sum_label, sum_val, n_proc) = match self.tab {
+                    Tab::Gpu => ("Σ dedicated", self.total, self.rows.len()),
+                    Tab::Ram => ("Σ private", self.ram_total, self.ram_rows.len()),
+                };
+                ui.strong(format!("{sum_label}: {}", fmt_bytes(sum_val)));
+                ui.label(format!("· {} processes", n_proc));
                 if self.paused {
                     ui.colored_label(egui::Color32::YELLOW, "paused");
                 }
@@ -252,70 +327,21 @@ impl eframe::App for App {
                     ui.colored_label(egui::Color32::GRAY, format!("nvidia-smi: {e}"));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("refresh: {} ms · source: Windows PDH GPU Process Memory", REFRESH.as_millis()));
+                    let src = match self.tab {
+                        Tab::Gpu => "Windows PDH GPU Process Memory",
+                        Tab::Ram => "Toolhelp32 + psapi",
+                    };
+                    ui.label(format!("refresh: {} ms · source: {src}", REFRESH.as_millis()));
                 });
             });
         });
 
         // ---- table ----
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                self.header(ui, "Process", SortKey::Name, NAME_W);
-                self.header(ui, "PID", SortKey::Pid, PID_W);
-                self.header(ui, "Dedicated", SortKey::Dedicated, MEM_W);
-                self.header(ui, "Shared", SortKey::Shared, MEM_W);
-                ui.label(egui::RichText::new("relative usage").weak());
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for r in &self.rows {
-                    ui.horizontal(|ui| {
-                        let text_color = if r.alive {
-                            egui::Color32::from_gray(225)
-                        } else {
-                            egui::Color32::from_gray(110)
-                        };
-                        let resp = ui.add_sized(
-                            [NAME_W, ROW_H],
-                            egui::Label::new(egui::RichText::new(&r.name).color(text_color)),
-                        );
-                        resp.on_hover_text(format!(
-                            "{}  (pid {})",
-                            r.name,
-                            r.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
-                        ));
-                        ui.add_sized(
-                            [PID_W, ROW_H],
-                            egui::Label::new(
-                                egui::RichText::new(r.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()))
-                                    .color(text_color),
-                            ),
-                        );
-                        ui.add_sized([MEM_W, ROW_H], egui::Label::new(fmt_bytes(r.ded)));
-                        ui.add_sized([MEM_W, ROW_H], egui::Label::new(fmt_bytes(r.sha)));
-                        // bar, scaled to the largest value currently on screen
-                        let max = self.rows.iter().map(|x| x.ded).max().unwrap_or(0);
-                        let w = ui.available_width().max(0.0);
-                        let bar_frac = if max > 0 { r.ded as f32 / max as f32 } else { 0.0 };
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 3.0, egui::Color32::from_gray(38));
-                        if bar_frac > 0.0 {
-                            let fill = egui::Rect::from_min_size(
-                                rect.min,
-                                egui::vec2(rect.width() * bar_frac, rect.height()),
-                            );
-                            let col = if r.ded >= 1024 * 1024 * 1024 {
-                                egui::Color32::from_rgb(226, 92, 78)
-                            } else if r.ded >= 256 * 1024 * 1024 {
-                                egui::Color32::from_rgb(226, 160, 64)
-                            } else {
-                                egui::Color32::from_rgb(88, 148, 226)
-                            };
-                            ui.painter().rect_filled(fill, 3.0, col);
-                        }
-                    });
-                }
-            });
+            match self.tab {
+                Tab::Gpu => self.gpu_table(ui),
+                Tab::Ram => self.ram_table(ui),
+            }
         });
     }
 }
@@ -336,6 +362,140 @@ impl App {
             } else {
                 self.sort_key = key;
                 self.desc = true;
+            }
+        }
+    }
+}
+
+impl App {
+    fn gpu_table(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            self.header(ui, "Process", SortKey::Name, NAME_W);
+            self.header(ui, "PID", SortKey::Pid, PID_W);
+            self.header(ui, "Dedicated", SortKey::Dedicated, MEM_W);
+            self.header(ui, "Shared", SortKey::Shared, MEM_W);
+            ui.label(egui::RichText::new("relative usage").weak());
+        });
+        ui.separator();
+        let max = self.rows.iter().map(|x| x.ded).max().unwrap_or(0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for r in &self.rows {
+                ui.horizontal(|ui| {
+                    let text_color = if r.alive {
+                        egui::Color32::from_gray(225)
+                    } else {
+                        egui::Color32::from_gray(110)
+                    };
+                    let resp = ui.add_sized(
+                        [NAME_W, ROW_H],
+                        egui::Label::new(egui::RichText::new(&r.name).color(text_color)),
+                    );
+                    resp.on_hover_text(format!(
+                        "{}  (pid {})",
+                        r.name,
+                        r.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
+                    ));
+                    ui.add_sized(
+                        [PID_W, ROW_H],
+                        egui::Label::new(
+                            egui::RichText::new(r.pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into()))
+                                .color(text_color),
+                        ),
+                    );
+                    ui.add_sized([MEM_W, ROW_H], egui::Label::new(fmt_bytes(r.ded)));
+                    ui.add_sized([MEM_W, ROW_H], egui::Label::new(fmt_bytes(r.sha)));
+                    let w = ui.available_width().max(0.0);
+                    let bar_frac = if max > 0 { r.ded as f32 / max as f32 } else { 0.0 };
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 3.0, egui::Color32::from_gray(38));
+                    if bar_frac > 0.0 {
+                        let fill = egui::Rect::from_min_size(
+                            rect.min,
+                            egui::vec2(rect.width() * bar_frac, rect.height()),
+                        );
+                        let col = if r.ded >= 1024 * 1024 * 1024 {
+                            egui::Color32::from_rgb(226, 92, 78)
+                        } else if r.ded >= 256 * 1024 * 1024 {
+                            egui::Color32::from_rgb(226, 160, 64)
+                        } else {
+                            egui::Color32::from_rgb(88, 148, 226)
+                        };
+                        ui.painter().rect_filled(fill, 3.0, col);
+                    }
+                });
+            }
+        });
+    }
+
+    fn ram_table(&mut self, ui: &mut egui::Ui) {
+        if let Some(sm) = self.sysmem {
+            let used = sm.total.saturating_sub(sm.avail);
+            let frac = if sm.total > 0 { used as f32 / sm.total as f32 } else { 0.0 };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .text(format!("Physical RAM: {} / {} in use ({}%)", fmt_bytes(used), fmt_bytes(sm.total), sm.load_pct)),
+            );
+        }
+        ui.horizontal(|ui| {
+            self.ram_header(ui, "Process (grouped)", RamSortKey::Name, NAME_W);
+            self.ram_header(ui, "#", RamSortKey::Count, PID_W);
+            self.ram_header(ui, "Private", RamSortKey::Private, MEM_W);
+            self.ram_header(ui, "Working set", RamSortKey::Working, MEM_W);
+            ui.label(egui::RichText::new("relative usage").weak());
+        });
+        ui.separator();
+        let max = self.ram_rows.iter().map(|x| x.private).max().unwrap_or(0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for r in &self.ram_rows {
+                ui.horizontal(|ui| {
+                    let resp = ui.add_sized(
+                        [NAME_W, ROW_H],
+                        egui::Label::new(egui::RichText::new(&r.name).color(egui::Color32::from_gray(225))),
+                    );
+                    let mut pids: Vec<String> = r.pids.iter().map(|x| x.to_string()).collect();
+                    pids.truncate(12);
+                    resp.on_hover_text(format!("{} instance(s) · pids: {}", r.count, pids.join(", ")));
+                    ui.add_sized([PID_W, ROW_H], egui::Label::new(r.count.to_string()));
+                    ui.add_sized([MEM_W, ROW_H], egui::Label::new(fmt_bytes(r.private)));
+                    ui.add_sized([MEM_W, ROW_H], egui::Label::new(fmt_bytes(r.working_set)));
+                    let w = ui.available_width().max(0.0);
+                    let bar_frac = if max > 0 { r.private as f32 / max as f32 } else { 0.0 };
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 3.0, egui::Color32::from_gray(38));
+                    if bar_frac > 0.0 {
+                        let fill = egui::Rect::from_min_size(
+                            rect.min,
+                            egui::vec2(rect.width() * bar_frac, rect.height()),
+                        );
+                        let col = if r.private >= 1024 * 1024 * 1024 {
+                            egui::Color32::from_rgb(226, 92, 78)
+                        } else if r.private >= 256 * 1024 * 1024 {
+                            egui::Color32::from_rgb(226, 160, 64)
+                        } else {
+                            egui::Color32::from_rgb(88, 148, 226)
+                        };
+                        ui.painter().rect_filled(fill, 3.0, col);
+                    }
+                });
+            }
+        });
+    }
+
+    fn ram_header(&mut self, ui: &mut egui::Ui, text: &str, key: RamSortKey, width: f32) {
+        let arrow = if self.ram_sort == key {
+            if self.ram_desc { " ▼" } else { " ▲" }
+        } else {
+            ""
+        };
+        if ui
+            .add_sized([width, ROW_H], egui::Button::new(egui::RichText::new(format!("{text}{arrow}")).strong()))
+            .clicked()
+        {
+            if self.ram_sort == key {
+                self.ram_desc = !self.ram_desc;
+            } else {
+                self.ram_sort = key;
+                self.ram_desc = true;
             }
         }
     }
