@@ -1,6 +1,6 @@
 [package]
 name = "vram-usage-visualizer"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Lightweight real-time per-process VRAM viewer for Windows"
 license = "MIT"
@@ -8,7 +8,10 @@ license = "MIT"
 [dependencies]
 # glow (OpenGL) backend instead of the default wgpu/D3D12: ~3x less system RAM
 # (measured: ~135 MB private vs ~400 MB for an otherwise empty window)
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links", "system_fonts", "x11", "wayland", "web_screen_reader"] }
+# x11/wayland/web_screen_reader are Linux/web-only; system_fonts spawns an eager
+# system-font enumeration (~1.7 MB WS, ~0.5 MB shared GPU measured). UI labels use
+# ASCII (bundled fonts cover them); tradeoff: non-Latin process names render as boxes.
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links"] }
 
 [build-dependencies]
 winres = "0.1"
