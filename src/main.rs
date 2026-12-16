@@ -1,16 +1,37 @@
 //! VRAM Usage Visualizer - lightweight real-time per-process VRAM viewer.
 //!
 //! Data sources:
-//!   * Windows PDH counters `\GPU Process Memory(*)\...` - per-process
+//!   * Windows: PDH counters `\GPU Process Memory(*)\...` - per-process
 //!     dedicated/shared GPU memory for every adapter (NVIDIA, AMD, Intel).
+//!   * Linux: nvidia-smi compute-apps (NVIDIA) + DRM fdinfo in /proc
+//!     (amdgpu/i915/xe resident memory). RAM from /proc on Linux.
 //!   * nvidia-smi - NVIDIA-specific extras (utilization, temperature).
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod nvsmi;
+// `pdh`/`ram` are the GPU/RAM collector modules; off Windows the Linux
+// implementations in linux_gpu.rs/linux_ram.rs provide the same interface.
+#[cfg(windows)]
 mod pdh;
+#[cfg(not(windows))]
+#[path = "linux_gpu.rs"]
+mod pdh;
+mod nvsmi;
+#[cfg(windows)]
+mod ram;
+#[cfg(not(windows))]
+#[path = "linux_ram.rs"]
 mod ram;
 mod memutil;
+
+#[cfg(windows)]
+const GPU_SRC: &str = "Windows PDH GPU Process Memory";
+#[cfg(not(windows))]
+const GPU_SRC: &str = "nvidia-smi + DRM fdinfo (/proc/*/fdinfo)";
+#[cfg(windows)]
+const RAM_SRC: &str = "Toolhelp32 + psapi";
+#[cfg(not(windows))]
+const RAM_SRC: &str = "/proc smaps_rollup + meminfo";
 
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,7 +114,7 @@ fn console_snapshot() -> eframe::Result<()> {
         std::thread::sleep(Duration::from_millis(800));
     }
     if let Some(e) = c.error() {
-        eprintln!("PDH error: {e}");
+        eprintln!("GPU collector error: {e}");
     }
     let mut names = Vec::with_capacity(512);
     pdh::process_snapshot_into(&mut names);
@@ -398,8 +419,8 @@ impl eframe::App for App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let src = match self.tab {
-                        Tab::Gpu => "Windows PDH GPU Process Memory",
-                        Tab::Ram => "Toolhelp32 + psapi",
+                        Tab::Gpu => GPU_SRC,
+                        Tab::Ram => RAM_SRC,
                     };
                     let unfoc = if focused { "" } else { " · unfocused" };
                     ui.label(format!("refresh: {} ms{unfoc} · source: {src}", interval.as_millis()));

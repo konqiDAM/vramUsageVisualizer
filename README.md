@@ -1,8 +1,8 @@
 # VRAM Usage Visualizer
 
-A lightweight, real-time viewer for **per-process GPU memory usage** on Windows.
-Built with Rust + [egui](https://github.com/emilk/egui) — a single small native
-window, no web stack, no telemetry.
+A lightweight, real-time viewer for **per-process GPU memory usage** on Windows
+and Linux. Built with Rust + [egui](https://github.com/emilk/egui) — a single
+small native window, no web stack, no telemetry.
 
 It answers one question instantly: *"How much VRAM is in use right now, and by
 what?"* — so you know what to close before loading a big model.
@@ -10,8 +10,14 @@ what?"* — so you know what to close before loading a big model.
 ## Features
 
 - Live per-process **Dedicated** and **Shared** GPU memory, sorted largest-first
-- Uses the same source as Task Manager (`\GPU Process Memory` PDH counters),
-  so it works for **every GPU vendor** (NVIDIA, AMD, Intel) with no extra SDKs
+- Windows: uses the same source as Task Manager (`\GPU Process Memory` PDH
+  counters), so it works for **every GPU vendor** (NVIDIA, AMD, Intel) with no
+  extra SDKs
+- Linux: NVIDIA via `nvidia-smi pmon` (falls back to `--query-compute-apps`);
+  AMD/Intel via per-process DRM fdinfo (`/proc/<pid>/fdinfo`, amdgpu/i915/xe)
+  — best-effort, only NVIDIA has been verified on real hardware so far
+- RAM tab: per-process private and working-set memory (Windows: psapi; Linux:
+  `/proc/<pid>/smaps_rollup` with `status` fallback) plus system RAM totals
 - Process names resolved via PIDs; exited processes fade out
 - Filter box (name or PID), sortable columns, pause button
 - NVIDIA extras when `nvidia-smi` is present: memory used/total, utilization,
@@ -20,14 +26,15 @@ what?"* — so you know what to close before loading a big model.
 
 ## Install
 
-Download `vram-usage-visualizer.exe` from the
-[latest release](https://github.com/konqiDAM/vramUsageVisualizer/releases/latest)
-and run it. No installer, no dependencies.
+Download the release for your OS from the
+[latest release](https://github.com/konqiDAM/vramUsageVisualizer/releases/latest):
+`vram-usage-visualizer.exe` for Windows, `vram-usage-visualizer-linux-x64` for
+Linux. No installer, no dependencies.
 
 ## Build & run
 
-Requires the Rust toolchain and the MSVC linker (Visual Studio 2022 Build
-Tools with "Desktop development with C++").
+Windows requires the Rust toolchain and the MSVC linker (Visual Studio 2022 Build
+Tools with "Desktop development with C++"):
 
 ```bat
 build.bat            :: locates VS automatically, then cargo build --release
@@ -41,10 +48,24 @@ cargo run --release
 
 The binary lands in `target/release/vram-usage-visualizer.exe`.
 
+Linux requires the Rust toolchain, a C compiler, `pkg-config`, and the Wayland /
+X11 / xkbcommon / OpenGL dev packages (Debian/Ubuntu):
+
+```sh
+sudo apt install build-essential pkg-config libwayland-dev libxkbcommon-dev \
+  libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev
+cargo build --release
+./target/release/vram-usage-visualizer
+```
+
 ### Console mode
 
+```sh
+./target/release/vram-usage-visualizer --once        # Linux
+```
+
 ```powershell
-vram-usage-visualizer --once
+vram-usage-visualizer.exe --once                     # Windows
 ```
 
 Prints a single sorted snapshot to stdout (useful for scripts / quick checks).
@@ -54,3 +75,5 @@ Prints a single sorted snapshot to stdout (useful for scripts / quick checks).
 - No admin rights required.
 - PDH counters are per-adapter but Windows does not tag which GPU a process
   used; the NVIDIA progress bar shows per-NVIDIA-card totals from nvidia-smi.
+- On Linux, reading other users' `/proc/<pid>/fdinfo` requires privileges, so
+  DRM-based rows only cover processes you can inspect.

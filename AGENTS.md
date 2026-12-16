@@ -5,7 +5,8 @@ Guidance for AI coding agents working in this repository.
 ## What this is
 
 **VRAM Usage Visualizer** — a lightweight, real-time, per-process GPU/RAM viewer
-for Windows. Single-window desktop app, target binary size kept small (~8 MB).
+for Windows and Linux. Single-window desktop app, target binary size kept
+small (~8 MB).
 
 - Repo: https://github.com/konqiDAM/vramUsageVisualizer
 
@@ -23,6 +24,17 @@ build.bat            :: calls vcvars64 (VS 2022 BuildTools), then cargo build --
 - `--once` CLI flag prints a single sorted snapshot to stdout and exits (useful for
   headless verification without opening a window).
 
+## Build (Linux)
+
+```bash
+cargo build --release
+```
+
+- Needs a Rust toolchain, `cc`, `pkg-config`, and Wayland/X11/OpenGL dev
+  libraries (e.g. Debian/Ubuntu: `libwayland-dev libxkbcommon-dev libx11-dev
+  libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev`).
+- Output: `target/release/vram-usage-visualizer`. `--once` works the same.
+
 ## Architecture
 
 Tiny by design. Only dependency: `eframe` (egui). **No other crates** — all Windows
@@ -31,9 +43,11 @@ APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
 | File | Role |
 |---|---|
 | `src/main.rs` | App state, tab switching (GPU / RAM), tables, sorting, refresh loop (~1 s) |
-| `src/pdh.rs` | Per-process VRAM via PDH counters `\GPU Process Memory(*)\...` (works for all GPU vendors) |
+| `src/pdh.rs` | Per-process VRAM via PDH counters `\GPU Process Memory(*)\...` (works for all GPU vendors, Windows only) |
+| `src/linux_gpu.rs` | Linux drop-in for `pdh` (same interface, selected via `#[path]` in `main.rs`): NVIDIA via `nvidia-smi pmon -s m` fb MB (covers graphics processes; `--query-compute-apps` fallback), plus best-effort DRM fdinfo `drm-resident-*` for amdgpu/i915/xe |
 | `src/nvsmi.rs` | NVIDIA-only extras (util %, temp) by shelling out to `nvidia-smi` |
-| `src/ram.rs` | System RAM per process via Toolhelp32 snapshot + psapi `GetProcessMemoryInfo`; totals via `GlobalMemoryStatusEx` |
+| `src/ram.rs` | System RAM per process via Toolhelp32 snapshot + psapi `GetProcessMemoryInfo`; totals via `GlobalMemoryStatusEx` (Windows only) |
+| `src/linux_ram.rs` | Linux drop-in for `ram`: `/proc/<pid>/smaps_rollup` (Private_Clean+Dirty, Rss) with `RssAnon`/`VmRSS` status fallback; totals from `/proc/meminfo` |
 | `build.rs` | Embeds `assets/app.ico` into the exe via `winres` |
 | `assets/make_icon.ps1` | Regenerates `app.ico` (16–256 px) + `icon_64.rgba` from `app_preview.png` (System.Drawing) |
 

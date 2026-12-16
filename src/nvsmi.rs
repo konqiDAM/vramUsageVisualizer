@@ -46,8 +46,9 @@ pub fn query() -> NvState {
     }
 }
 
+// nvidia-smi may print decimals (e.g. temperature.gpu is "48.41" on Linux).
 fn num(s: &str) -> u64 {
-    s.trim().parse().unwrap_or(0)
+    s.trim().parse::<f64>().ok().map(|v| v.round() as u64).unwrap_or(0)
 }
 
 fn parse_line(line: &str) -> Option<GpuInfo> {
@@ -62,4 +63,23 @@ fn parse_line(line: &str) -> Option<GpuInfo> {
         util_pct: num(f[3]),
         temp_c: num(f[4]),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_line_accepts_decimal_fields() {
+        let g = parse_line("NVIDIA GeForce RTX 3090, 928, 24576, 7, 48.41").unwrap();
+        assert_eq!(g.name, "NVIDIA GeForce RTX 3090");
+        assert_eq!(g.used_mib, 928);
+        assert_eq!(g.total_mib, 24576);
+        assert_eq!(g.util_pct, 7);
+        assert_eq!(g.temp_c, 48);
+        let g = parse_line("RTX, 0, 100, [N/A], 45").unwrap();
+        assert_eq!(g.util_pct, 0);
+        assert_eq!(g.temp_c, 45);
+        assert!(parse_line("too, few").is_none());
+    }
 }

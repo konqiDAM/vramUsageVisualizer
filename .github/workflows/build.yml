@@ -29,6 +29,26 @@ jobs:
           name: vram-usage-visualizer-windows-x64
           path: dist/vram-usage-visualizer.exe
 
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libegl1-mesa-dev
+      - name: Build (release)
+        run: cargo build --release --locked
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp target/release/vram-usage-visualizer dist/vram-usage-visualizer-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vram-usage-visualizer-linux-x64
+          path: dist/vram-usage-visualizer-linux-x64
+
   # When Cargo.toml's version changes on main, cut the matching vX.Y.Z tag.
   # NOTE: we do NOT rely on the tag push re-triggering this workflow — pushes
   # made with GITHUB_TOKEN do not start new workflow runs. The release job below
@@ -62,10 +82,11 @@ jobs:
   # Publish a GitHub Release whenever there is a tag to publish:
   # either this run was triggered by a v* tag push, or autotag just created one.
   release:
-    needs: [build, autotag]
+    needs: [build, linux, autotag]
     if: >-
       always() &&
       needs.build.result == 'success' &&
+      needs.linux.result == 'success' &&
       (startsWith(github.ref, 'refs/tags/v') || needs.autotag.outputs.tag != '')
     runs-on: ubuntu-latest
     steps:
@@ -81,10 +102,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: vram-usage-visualizer-windows-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: vram-usage-visualizer-linux-x64
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tagname.outputs.tag }}
           name: ${{ steps.tagname.outputs.tag }}
-          files: vram-usage-visualizer.exe
+          files: |
+            vram-usage-visualizer.exe
+            vram-usage-visualizer-linux-x64
           generate_release_notes: true
           fail_on_unmatched_files: true
