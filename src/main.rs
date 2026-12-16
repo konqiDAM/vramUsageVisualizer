@@ -94,6 +94,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([620.0, 360.0])
             .with_title("VRAM Usage Visualizer")
+            // Wayland matches the window to its .desktop entry and icon by app_id.
+            .with_app_id("vram-usage-visualizer")
             // eframe otherwise installs its own default window icon, ignoring the
             // exe's embedded resource. 64x64 straight-alpha RGBA from app_preview.png.
             .with_icon(egui::IconData {
@@ -245,6 +247,9 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        // Both summary bars are always visible, so refresh system RAM on
+        // every tick regardless of the active tab.
+        self.sysmem = ram::system_memory();
         // Only enumerate the visible tab; a tab switch forces an immediate
         // refresh (see ui()), so the hidden tab costs nothing per tick.
         match self.tab {
@@ -304,7 +309,6 @@ impl App {
 
     fn refresh_ram(&mut self) {
         let filter = self.filter.as_str();
-        self.sysmem = ram::system_memory();
         ram::process_ram_into(&mut self.ram_buf);
         // Sort the reused buffer by name (case-insensitive) and group equal
         // names in one pass; row slots, name Strings and pid Vecs are reused.
@@ -444,6 +448,15 @@ impl eframe::App for App {
                     }
                 });
             }
+            // Physical RAM summary bar, shown on both tabs.
+            if let Some(sm) = self.sysmem {
+                let used = sm.total.saturating_sub(sm.avail);
+                let frac = if sm.total > 0 { used as f32 / sm.total as f32 } else { 0.0 };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("Physical RAM: {} / {} in use ({}%)", fmt_bytes(used), fmt_bytes(sm.total), sm.load_pct)),
+                );
+            }
         });
 
         // ---- bottom status ----
@@ -564,14 +577,6 @@ impl App {
     }
 
     fn ram_table(&mut self, ui: &mut egui::Ui) {
-        if let Some(sm) = self.sysmem {
-            let used = sm.total.saturating_sub(sm.avail);
-            let frac = if sm.total > 0 { used as f32 / sm.total as f32 } else { 0.0 };
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .text(format!("Physical RAM: {} / {} in use ({}%)", fmt_bytes(used), fmt_bytes(sm.total), sm.load_pct)),
-            );
-        }
         ui.horizontal(|ui| {
             self.ram_header(ui, "Process (grouped)", RamSortKey::Name, NAME_W);
             self.ram_header(ui, "#", RamSortKey::Count, PID_W);

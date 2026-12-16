@@ -1,6 +1,6 @@
 [package]
 name = "vram-usage-visualizer"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight real-time per-process VRAM viewer for Windows and Linux"
 license = "MIT"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VRAM Usage Visualizer
+Comment=Real-time per-process GPU and RAM usage viewer
+Exec=vram-usage-visualizer
+Icon=vram-usage-visualizer
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=true
+StartupWMClass=vram-usage-visualizer

@@ -1,5 +1,8 @@
 # VRAM Usage Visualizer
 
+![VRAM tab](assets/screenshot-gpu.png)
+![RAM tab](assets/screenshot-ram.png)
+
 A lightweight, real-time viewer for **per-process GPU memory usage** on Windows
 and Linux. Built with Rust + [egui](https://github.com/emilk/egui) — a single
 small native window, no web stack, no telemetry.
@@ -16,13 +19,15 @@ what?"* — so you know what to close before loading a big model.
 - Linux: NVIDIA via `nvidia-smi pmon` (falls back to `--query-compute-apps`);
   AMD/Intel via per-process DRM fdinfo (`/proc/<pid>/fdinfo`, amdgpu/i915/xe)
   — best-effort, only NVIDIA has been verified on real hardware so far
-- RAM tab: per-process private and working-set memory (Windows: psapi; Linux:
+- RAM tab: private and working-set memory per process name (rows with the same
+  exe name are grouped, with an instance count; Windows: psapi; Linux:
   `/proc/<pid>/smaps_rollup` with `status` fallback) plus system RAM totals
 - Process names resolved via PIDs; exited processes fade out
 - Filter box (name or PID), sortable columns, pause button
+- VRAM and physical RAM summary bars stay visible on both tabs
 - NVIDIA extras when `nvidia-smi` is present: memory used/total, utilization,
   temperature
-- 1-second refresh, tiny footprint
+- 1-second refresh when focused (4 seconds when unfocused), tiny footprint
 
 ## Install
 
@@ -30,6 +35,10 @@ Download the release for your OS from the
 [latest release](https://github.com/konqiDAM/vramUsageVisualizer/releases/latest):
 `vram-usage-visualizer.exe` for Windows, `vram-usage-visualizer-linux-x64` for
 Linux. No installer, no dependencies.
+
+On Linux, run `./install-linux.sh path/to/vram-usage-visualizer-linux-x64` to
+install the binary, the app icon, and a menu entry for the current user. This
+is needed for the app icon to show on Wayland (KDE, GNOME).
 
 ## Build & run
 
@@ -73,6 +82,8 @@ Prints a single sorted snapshot to stdout (useful for scripts / quick checks).
 ## Notes
 
 - No admin rights required.
+- Windows requires Windows 10 20H1 or later (the `\GPU Process Memory` PDH
+  counters do not exist on older versions).
 - PDH counters are per-adapter but Windows does not tag which GPU a process
   used; the NVIDIA progress bar shows per-NVIDIA-card totals from nvidia-smi.
 - On Linux, reading other users' `/proc/<pid>/fdinfo` and `/proc/<pid>/smaps_rollup`
