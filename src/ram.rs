@@ -88,19 +88,16 @@ pub struct SystemMemory {
     pub avail: u64,
 }
 
-fn wide_to_string(buf: &[u16]) -> String {
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..n])
-}
-
 /// One entry per running process. Processes we can't open (e.g. some
 /// protected system ones) contribute zeros rather than being skipped.
+/// Slots and their name buffers are reused across ticks.
 pub fn process_ram_into(out: &mut Vec<ProcRam>) {
-    out.clear();
     out.reserve(512);
+    let mut n = 0usize;
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap as isize == -1 || snap.is_null() {
+            out.clear();
             return;
         }
         let mut pe: ProcessEntry32W = std::mem::zeroed();
@@ -108,7 +105,6 @@ pub fn process_ram_into(out: &mut Vec<ProcRam>) {
         let mut ok = Process32FirstW(snap, &mut pe) != 0;
         while ok {
             let pid = pe.process_id;
-            let name = wide_to_string(&pe.sz_exe_file);
             let mut private = 0u64;
             let mut ws = 0u64;
             if pid != 0 {
@@ -123,14 +119,32 @@ pub fn process_ram_into(out: &mut Vec<ProcRam>) {
                     CloseHandle(h);
                 }
             }
-            if !name.is_empty() {
-                out.push(ProcRam { pid, name, private, working_set: ws });
+            let len = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+            if len > 0 {
+                let name_w = &pe.sz_exe_file[..len];
+                if n < out.len() {
+                    let slot = &mut out[n];
+                    slot.pid = pid;
+                    slot.name.clear();
+                    slot.name.extend(char::decode_utf16(name_w.iter().copied()).map(|r| r.unwrap_or('\u{FFFD}')));
+                    slot.private = private;
+                    slot.working_set = ws;
+                } else {
+                    out.push(ProcRam {
+                        pid,
+                        name: String::from_utf16_lossy(name_w),
+                        private,
+                        working_set: ws,
+                    });
+                }
+                n += 1;
             }
             pe.dw_size = size_of::<ProcessEntry32W>() as u32;
             ok = Process32NextW(snap, &mut pe) != 0;
         }
         CloseHandle(snap);
     }
+    out.truncate(n);
 }
 
 pub fn system_memory() -> Option<SystemMemory> {

@@ -349,8 +349,9 @@ struct ProcessEntry32 {
     sz_exe_file: [u16; 260],
 }
 
-pub fn process_snapshot_into(out: &mut HashMap<u32, String>) {
-    out.clear();
+/// Snapshot running processes as (pid, exe name) pairs, reusing the Vec slots
+/// and their String buffers across ticks (no per-process allocation once warm).
+pub fn process_snapshot_into(out: &mut Vec<(u32, String)>) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> H;
@@ -359,9 +360,11 @@ pub fn process_snapshot_into(out: &mut HashMap<u32, String>) {
         fn CloseHandle(h: H) -> i32;
     }
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    let mut n = 0usize;
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || (snap as isize) == -1 {
+            out.clear();
             return;
         }
         let mut e = ProcessEntry32 {
@@ -371,8 +374,17 @@ pub fn process_snapshot_into(out: &mut HashMap<u32, String>) {
         if Process32FirstW(snap, &mut e) != 0 {
             loop {
                 if e.th32_process_id != 0 {
-                    let name: Vec<u16> = e.sz_exe_file.iter().take_while(|&&c| c != 0).copied().collect();
-                    out.insert(e.th32_process_id, String::from_utf16_lossy(&name));
+                    let len = e.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(e.sz_exe_file.len());
+                    let name = &e.sz_exe_file[..len];
+                    if n < out.len() {
+                        let slot = &mut out[n];
+                        slot.0 = e.th32_process_id;
+                        slot.1.clear();
+                        slot.1.extend(char::decode_utf16(name.iter().copied()).map(|r| r.unwrap_or('\u{FFFD}')));
+                    } else {
+                        out.push((e.th32_process_id, String::from_utf16_lossy(name)));
+                    }
+                    n += 1;
                 }
                 if Process32NextW(snap, &mut e) == 0 {
                     break;
@@ -381,4 +393,5 @@ pub fn process_snapshot_into(out: &mut HashMap<u32, String>) {
         }
         CloseHandle(snap);
     }
+    out.truncate(n);
 }

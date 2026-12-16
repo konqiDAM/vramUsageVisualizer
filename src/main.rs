@@ -13,6 +13,7 @@ mod ram;
 mod memutil;
 
 use eframe::egui;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_millis(1000);
@@ -44,9 +45,16 @@ fn main() -> eframe::Result<()> {
     }
 
     let nv = std::sync::Arc::new(std::sync::Mutex::new(nvsmi::NvState::default()));
+    let nv_paused = std::sync::Arc::new(AtomicBool::new(false));
     {
         let nv2 = nv.clone();
+        let paused = nv_paused.clone();
         std::thread::spawn(move || loop {
+            // Don't spawn nvidia-smi while the view is paused; cached state stays on screen.
+            if paused.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
             let s = nvsmi::query();
             let failed = s.err.is_some() || s.gpus.is_empty();
             if let Ok(mut g) = nv2.lock() {
@@ -58,7 +66,7 @@ fn main() -> eframe::Result<()> {
         });
     }
 
-    let app = App::new(nv);
+    let app = App::new(nv, nv_paused);
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 640.0])
@@ -80,12 +88,12 @@ fn console_snapshot() -> eframe::Result<()> {
     if let Some(e) = c.error() {
         eprintln!("PDH error: {e}");
     }
-    let mut names = std::collections::HashMap::new();
+    let mut names = Vec::with_capacity(512);
     pdh::process_snapshot_into(&mut names);
     let mut rows = c.rows();
     for r in rows.iter_mut() {
         if let Some(pid) = r.pid {
-            if let Some(n) = names.get(&pid) {
+            if let Some((_, n)) = names.iter().find(|(p, _)| *p == pid) {
                 r.label = n.clone();
             }
         }
@@ -156,8 +164,9 @@ struct ViewRow {
 
 struct App {
     collector: pdh::Collector,
-    names: std::collections::HashMap<u32, String>,
+    names: Vec<(u32, String)>,
     nv: std::sync::Arc<std::sync::Mutex<nvsmi::NvState>>,
+    nv_paused: std::sync::Arc<AtomicBool>,
     nv_cached: nvsmi::NvState,
     nv_checked: Instant,
     gpu_buf: Vec<pdh::Row>,
@@ -178,11 +187,12 @@ struct App {
 }
 
 impl App {
-    fn new(nv: std::sync::Arc<std::sync::Mutex<nvsmi::NvState>>) -> Self {
+    fn new(nv: std::sync::Arc<std::sync::Mutex<nvsmi::NvState>>, nv_paused: std::sync::Arc<AtomicBool>) -> Self {
         Self {
             collector: pdh::Collector::new(),
-            names: std::collections::HashMap::new(),
+            names: Vec::with_capacity(512),
             nv,
+            nv_paused,
             nv_cached: nvsmi::NvState::default(),
             nv_checked: Instant::now(),
             gpu_buf: Vec::with_capacity(512),
@@ -204,9 +214,17 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        // Only enumerate the visible tab; a tab switch forces an immediate
+        // refresh (see ui()), so the hidden tab costs nothing per tick.
+        match self.tab {
+            Tab::Gpu => self.refresh_gpu(),
+            Tab::Ram => self.refresh_ram(),
+        }
+    }
+
+    fn refresh_gpu(&mut self) {
         self.collector.collect();
-        // Reuse the pid->name map in place instead of building a fresh
-        // HashMap<u32, String> (N Strings + table) every tick.
+        // Slot-reusing process snapshot; no per-tick String churn once warm.
         pdh::process_snapshot_into(&mut self.names);
         // Filter is folded case-insensitively during comparison (memutil);
         // no per-tick lowercased copy is allocated.
@@ -218,11 +236,16 @@ impl App {
                 || memutil::contains_ci(&r.label, filter)
                 || memutil::pid_contains(r.pid, filter)
         }).map(|r| {
-            let alive = r.pid.map(|p| self.names.contains_key(&p)).unwrap_or(false);
-            let name = r.pid
-                .and_then(|p| self.names.get(&p).cloned())
-                .unwrap_or_else(|| r.label.clone());
-            ViewRow { pid: r.pid, name, ded: r.dedicated, sha: r.shared, alive }
+            let proc_name = r.pid.and_then(|p| {
+                self.names.iter().find(|(sp, _)| *sp == p).map(|(_, n)| n)
+            });
+            ViewRow {
+                pid: r.pid,
+                name: proc_name.cloned().unwrap_or_else(|| r.label.clone()),
+                ded: r.dedicated,
+                sha: r.shared,
+                alive: proc_name.is_some(),
+            }
         }));
         let desc = self.desc;
         let key = self.sort_key;
@@ -236,13 +259,10 @@ impl App {
             if desc { o.reverse() } else { o }
         });
         self.total = self.rows.iter().map(|r| r.ded).sum();
+    }
 
-        // --- RAM tab: group processes by exe name ---
-        // RAM enumeration only matters while the RAM tab is on screen; a tab
-        // switch forces an immediate refresh (see ui()), so it costs ~1 frame.
-        if self.tab != Tab::Ram {
-            return;
-        }
+    fn refresh_ram(&mut self) {
+        let filter = self.filter.as_str();
         self.sysmem = ram::system_memory();
         ram::process_ram_into(&mut self.ram_buf);
         let mut groups: std::collections::BTreeMap<String, RamRow> = std::collections::BTreeMap::new();
@@ -265,10 +285,11 @@ impl App {
             e.working_set += pr.working_set;
             e.pids.push(pr.pid);
         }
-        let mut rrows: Vec<RamRow> = groups.into_values().collect();
+        self.ram_rows.clear();
+        self.ram_rows.extend(groups.into_values());
         let rdesc = self.ram_desc;
         let rkey = self.ram_sort;
-        rrows.sort_by(|a, b| {
+        self.ram_rows.sort_by(|a, b| {
             let o = match rkey {
                 RamSortKey::Name => memutil::ci_cmp(&a.name, &b.name),
                 RamSortKey::Count => a.count.cmp(&b.count),
@@ -277,14 +298,14 @@ impl App {
             };
             if rdesc { o.reverse() } else { o }
         });
-        self.ram_total = rrows.iter().map(|r| r.private).sum();
-        self.ram_rows = rrows;
+        self.ram_total = self.ram_rows.iter().map(|r| r.private).sum();
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(false));
+        self.nv_paused.store(self.paused, Ordering::Relaxed);
         // Back off the tick when the window is unfocused: a mirror nobody is
         // watching should not page-fault N strings a second. The status bar
         // reports the effective interval, so honesty is preserved.
@@ -311,15 +332,21 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("VRAM Usage Visualizer");
                 ui.separator();
-                for (t, label) in [(Tab::Gpu, "\u{1F3AE} VRAM"), (Tab::Ram, "\u{1F9E0} RAM")] {
+                for (t, label) in [(Tab::Gpu, "VRAM"), (Tab::Ram, "RAM")] {
                     if ui.selectable_label(self.tab == t, label).clicked() {
                         self.tab = t;
-                        // RAM data is gated to the visible tab; refresh on switch.
-                        self.next = Instant::now();
+                        // Only the visible tab is refreshed; populate it now. A
+                        // paused app still fills the newly shown tab once, then
+                        // stays frozen.
+                        if self.paused {
+                            self.refresh();
+                        } else {
+                            self.next = Instant::now();
+                        }
                     }
                 }
                 ui.separator();
-                let pause_txt = if self.paused { "▶ Resume" } else { "⏸ Pause" };
+                let pause_txt = if self.paused { "Resume" } else { "Pause" };
                 if ui.button(pause_txt).clicked() {
                     self.paused = !self.paused;
                 }
@@ -338,7 +365,7 @@ impl eframe::App for App {
                     ui.colored_label(egui::Color32::YELLOW, "paused");
                 }
                 if let Some(e) = self.collector.error() {
-                    ui.colored_label(egui::Color32::from_rgb(230, 120, 80), format!("⚠ {e}"));
+                    ui.colored_label(egui::Color32::from_rgb(230, 120, 80), format!("! {e}"));
                 }
             });
             // NVIDIA summary line (if available)
@@ -386,7 +413,7 @@ impl eframe::App for App {
 impl App {
     fn header(&mut self, ui: &mut egui::Ui, text: &str, key: SortKey, width: f32) {
         let arrow = if self.sort_key == key {
-            if self.desc { " ▼" } else { " ▲" }
+            if self.desc { " v" } else { " ^" }
         } else {
             ""
         };
@@ -427,11 +454,10 @@ impl App {
                         [NAME_W, ROW_H],
                         egui::Label::new(egui::RichText::new(&r.name).color(text_color)),
                     );
-                    resp.on_hover_text(format!(
-                        "{}  (pid {})",
-                        r.name,
-                        r.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())
-                    ));
+                    resp.on_hover_ui(|ui| {
+                        let pid = r.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into());
+                        ui.label(format!("{}  (pid {pid})", r.name));
+                    });
                     ui.add_sized(
                         [PID_W, ROW_H],
                         egui::Label::new(
@@ -489,9 +515,10 @@ impl App {
                         [NAME_W, ROW_H],
                         egui::Label::new(egui::RichText::new(&r.name).color(egui::Color32::from_gray(225))),
                     );
-                    let mut pids: Vec<String> = r.pids.iter().map(|x| x.to_string()).collect();
-                    pids.truncate(12);
-                    resp.on_hover_text(format!("{} instance(s) · pids: {}", r.count, pids.join(", ")));
+                    resp.on_hover_ui(|ui| {
+                        let pids: Vec<String> = r.pids.iter().take(12).map(|x| x.to_string()).collect();
+                        ui.label(format!("{} instance(s) · pids: {}", r.count, pids.join(", ")));
+                    });
                     ui.add_sized([PID_W, ROW_H], egui::Label::new(r.count.to_string()));
                     ui.add_sized([MEM_W, ROW_H], egui::Label::new(fmt_bytes(r.private)));
                     ui.add_sized([MEM_W, ROW_H], egui::Label::new(fmt_bytes(r.working_set)));
@@ -520,7 +547,7 @@ impl App {
 
     fn ram_header(&mut self, ui: &mut egui::Ui, text: &str, key: RamSortKey, width: f32) {
         let arrow = if self.ram_sort == key {
-            if self.ram_desc { " ▼" } else { " ▲" }
+            if self.ram_desc { " v" } else { " ^" }
         } else {
             ""
         };
