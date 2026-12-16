@@ -3,8 +3,9 @@
 //! Data sources:
 //!   * Windows: PDH counters `\GPU Process Memory(*)\...` - per-process
 //!     dedicated/shared GPU memory for every adapter (NVIDIA, AMD, Intel).
-//!   * Linux: nvidia-smi compute-apps (NVIDIA) + DRM fdinfo in /proc
-//!     (amdgpu/i915/xe resident memory). RAM from /proc on Linux.
+//!   * Linux: nvidia-smi pmon (NVIDIA, falling back to --query-compute-apps)
+//!     + DRM fdinfo in /proc (amdgpu/i915/xe/NVIDIA resident memory), merged
+//!     per PID. RAM from /proc on Linux.
 //!   * nvidia-smi - NVIDIA-specific extras (utilization, temperature).
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -199,6 +200,7 @@ struct App {
     nv_checked: Instant,
     gpu_buf: Vec<pdh::Row>,
     ram_buf: Vec<ram::ProcRam>,
+    name_idx: std::collections::HashMap<u32, usize>,
     rows: Vec<ViewRow>,
     total: u64,
     filter: String,
@@ -225,6 +227,7 @@ impl App {
             nv_checked: Instant::now(),
             gpu_buf: Vec::with_capacity(512),
             ram_buf: Vec::with_capacity(512),
+            name_idx: std::collections::HashMap::with_capacity(512),
             rows: Vec::with_capacity(512),
             total: 0,
             filter: String::new(),
@@ -251,13 +254,23 @@ impl App {
     }
 
     fn refresh_gpu(&mut self) {
+        // Skip pmon spawning when nvsmi already reports nvidia-smi missing.
+        let nv_missing = self.nv_cached.err.is_some() && self.nv_cached.gpus.is_empty();
+        self.collector.set_nvidia_missing(nv_missing);
         self.collector.collect();
         // Slot-reusing process snapshot; no per-tick String churn once warm.
         pdh::process_snapshot_into(&mut self.names);
+        // PID -> names index lookup map, reused across ticks (was O(n²)).
+        self.name_idx.clear();
+        for (i, (pid, _)) in self.names.iter().enumerate() {
+            self.name_idx.insert(*pid, i);
+        }
         // Filter is folded case-insensitively during comparison (memutil);
         // no per-tick lowercased copy is allocated.
         let filter = self.filter.as_str();
         self.collector.rows_into(&mut self.gpu_buf);
+        let names = &self.names;
+        let name_idx = &self.name_idx;
         self.rows.clear();
         self.rows.extend(self.gpu_buf.iter().filter(|r| {
             filter.is_empty()
@@ -265,11 +278,11 @@ impl App {
                 || memutil::pid_contains(r.pid, filter)
         }).map(|r| {
             let proc_name = r.pid.and_then(|p| {
-                self.names.iter().find(|(sp, _)| *sp == p).map(|(_, n)| n)
+                name_idx.get(&p).map(|&i| names[i].1.as_str())
             });
             ViewRow {
                 pid: r.pid,
-                name: proc_name.cloned().unwrap_or_else(|| r.label.clone()),
+                name: proc_name.map(|n| n.to_string()).unwrap_or_else(|| r.label.clone()),
                 ded: r.dedicated,
                 sha: r.shared,
                 alive: proc_name.is_some(),
@@ -293,7 +306,11 @@ impl App {
         let filter = self.filter.as_str();
         self.sysmem = ram::system_memory();
         ram::process_ram_into(&mut self.ram_buf);
-        let mut groups: std::collections::BTreeMap<String, RamRow> = std::collections::BTreeMap::new();
+        // Sort the reused buffer by name (case-insensitive) and group equal
+        // names in one pass; row slots, name Strings and pid Vecs are reused.
+        self.ram_buf
+            .sort_unstable_by(|a, b| memutil::ci_cmp(&a.name, &b.name));
+        let mut groups = 0usize;
         for pr in self.ram_buf.iter() {
             if !filter.is_empty()
                 && !memutil::contains_ci(&pr.name, filter)
@@ -301,20 +318,38 @@ impl App {
             {
                 continue;
             }
-            let e = groups.entry(pr.name.to_lowercase()).or_insert_with(|| RamRow {
-                name: pr.name.clone(),
-                count: 0,
-                private: 0,
-                working_set: 0,
-                pids: Vec::new(),
-            });
-            e.count += 1;
-            e.private += pr.private;
-            e.working_set += pr.working_set;
-            e.pids.push(pr.pid);
+            let same_group = groups > 0
+                && memutil::ci_cmp(&self.ram_rows[groups - 1].name, &pr.name)
+                    == std::cmp::Ordering::Equal;
+            if same_group {
+                let g = &mut self.ram_rows[groups - 1];
+                g.count += 1;
+                g.private += pr.private;
+                g.working_set += pr.working_set;
+                g.pids.push(pr.pid);
+            } else {
+                if groups < self.ram_rows.len() {
+                    let slot = &mut self.ram_rows[groups];
+                    slot.name.clear();
+                    slot.name.push_str(&pr.name);
+                    slot.count = 1;
+                    slot.private = pr.private;
+                    slot.working_set = pr.working_set;
+                    slot.pids.clear();
+                    slot.pids.push(pr.pid);
+                } else {
+                    self.ram_rows.push(RamRow {
+                        name: pr.name.clone(),
+                        count: 1,
+                        private: pr.private,
+                        working_set: pr.working_set,
+                        pids: vec![pr.pid],
+                    });
+                }
+                groups += 1;
+            }
         }
-        self.ram_rows.clear();
-        self.ram_rows.extend(groups.into_values());
+        self.ram_rows.truncate(groups);
         let rdesc = self.ram_desc;
         let rkey = self.ram_sort;
         self.ram_rows.sort_by(|a, b| {
@@ -412,10 +447,20 @@ impl eframe::App for App {
         });
 
         // ---- bottom status ----
+        let hidden = match self.tab {
+            Tab::Gpu => self.collector.hidden(),
+            Tab::Ram => ram::hidden_processes(),
+        };
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(e) = &self.nv_cached.err {
                     ui.colored_label(egui::Color32::GRAY, format!("nvidia-smi: {e}"));
+                }
+                if hidden > 0 {
+                    ui.colored_label(
+                        egui::Color32::GRAY,
+                        format!("{hidden} process(es) not readable (other users)"),
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let src = match self.tab {

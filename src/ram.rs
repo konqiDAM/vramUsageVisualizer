@@ -158,3 +158,8 @@ pub fn system_memory() -> Option<SystemMemory> {
         }
     }
 }
+
+/// Processes whose RAM details could not be read (always 0 on Windows).
+pub fn hidden_processes() -> usize {
+    0
+}

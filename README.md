@@ -75,5 +75,11 @@ Prints a single sorted snapshot to stdout (useful for scripts / quick checks).
 - No admin rights required.
 - PDH counters are per-adapter but Windows does not tag which GPU a process
   used; the NVIDIA progress bar shows per-NVIDIA-card totals from nvidia-smi.
-- On Linux, reading other users' `/proc/<pid>/fdinfo` requires privileges, so
-  DRM-based rows only cover processes you can inspect.
+- On Linux, reading other users' `/proc/<pid>/fdinfo` and `/proc/<pid>/smaps_rollup`
+  requires privileges, so rows for other users' processes are partial or absent.
+  The status bar shows how many processes could not be read.
+- On Linux kernels without `drm-client-id` in DRM fdinfo (older than 6.9),
+  dup'd file descriptors of one process can be counted more than once.
+- NVIDIA and DRM fdinfo data are merged per PID, so hybrid-GPU processes show
+  both NVIDIA VRAM and Intel/AMD memory; NVIDIA system memory is added from
+  fdinfo without double-counting VRAM already reported by `nvidia-smi pmon`.

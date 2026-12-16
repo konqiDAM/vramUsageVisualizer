@@ -170,6 +170,15 @@ impl Collector {
         self.err.as_deref()
     }
 
+    /// Processes whose details could not be read (always 0 on Windows).
+    pub fn hidden(&self) -> usize {
+        0
+    }
+
+    /// No-op on Windows; the Linux collector pauses `nvidia-smi pmon` when
+    /// `nvsmi` already reports nvidia-smi missing.
+    pub fn set_nvidia_missing(&self, _missing: bool) {}
+
     /// Discover new process instances, drop stale ones. Runs periodically.
     fn sync(&mut self) {
         self.last_sync = Instant::now();
@@ -290,9 +299,8 @@ impl Collector {
     /// PDH exposes one instance per process per adapter; aggregate instances
     /// sharing a PID so each process appears once (like Task Manager).
     fn fill_rows(&self, out: &mut Vec<Row>) {
-        out.clear();
-        out.reserve(self.entries.len());
         let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(self.entries.len());
+        let mut n = 0usize;
         for e in self.entries.values() {
             if let Some(pid) = e.pid {
                 if let Some(&i) = by_pid.get(&pid) {
@@ -300,15 +308,26 @@ impl Collector {
                     out[i].shared += e.sha_val;
                     continue;
                 }
-                by_pid.insert(pid, out.len());
+                by_pid.insert(pid, n);
             }
-            out.push(Row {
-                pid: e.pid,
-                label: e.label.clone(),
-                dedicated: e.ded_val,
-                shared: e.sha_val,
-            });
+            if n < out.len() {
+                let dst = &mut out[n];
+                dst.pid = e.pid;
+                dst.label.clear();
+                dst.label.push_str(&e.label);
+                dst.dedicated = e.ded_val;
+                dst.shared = e.sha_val;
+            } else {
+                out.push(Row {
+                    pid: e.pid,
+                    label: e.label.clone(),
+                    dedicated: e.ded_val,
+                    shared: e.sha_val,
+                });
+            }
+            n += 1;
         }
+        out.truncate(n);
     }
 
     pub fn rows(&self) -> Vec<Row> {

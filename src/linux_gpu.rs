@@ -3,15 +3,31 @@
 //! Sources, merged per PID:
 //!   * `nvidia-smi pmon -c 1 -s m` - per-process framebuffer usage on
 //!     NVIDIA, including graphics-only processes; falls back to
-//!     `--query-compute-apps` when pmon has no usable rows.
+//!     `--query-compute-apps` when pmon has no usable rows. Runs in a
+//!     background thread with failure backoff, and is refreshed every 2 s.
+//!     Skipped when the NVIDIA kernel driver is absent or `nvsmi` already
+//!     reports nvidia-smi missing.
 //!   * DRM fdinfo (`/proc/<pid>/fdinfo/<fd>` for fds pointing at
 //!     `/dev/dri/*`) - kernel-standard `drm-resident-<region>` stats
-//!     (amdgpu `vram`/`gtt`, i915 `local0`/`system0`, xe `vram0`/`gtt0`).
-//!     Best-effort: unreadable processes (other users, hidepid) are skipped.
+//!     (amdgpu `vram`/`gtt`, i915 `local0`/`system0`, xe `vram0`/`gtt0`,
+//!     NVIDIA `system`). Best-effort: unreadable processes (other users,
+//!     hidepid) are skipped and counted in `Collector::hidden`.
 //! Same public interface as pdh.rs so main.rs needs no cfg branches.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::Path;
 use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const NV_OK_PERIOD: Duration = Duration::from_secs(2);
+const NV_FAIL_BACKOFF: Duration = Duration::from_secs(30);
+const NAME_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Row {
@@ -21,23 +37,105 @@ pub struct Row {
     pub shared: u64,
 }
 
+#[derive(Default)]
+struct NvShared {
+    rows: Vec<Row>,
+    /// True when the last nvidia_rows() run returned `Some` (source usable).
+    ok: bool,
+}
+
 pub struct Collector {
     rows: Vec<Row>,
     err: Option<String>,
+    hidden: usize,
+    scan: DrmScan,
+    nv: Arc<Mutex<NvShared>>,
+    nv_missing: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Collector {
     pub fn new() -> Self {
-        Collector { rows: Vec::new(), err: None }
+        let nv = Arc::new(Mutex::new(NvShared::default()));
+        let nv_missing = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let nv = nv.clone();
+            let nv_missing = nv_missing.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                // Don't spawn nvidia-smi when the driver is absent or nvsmi
+                // already reports it missing. File existence is one cheap
+                // stat, not a process spawn.
+                let nvidia_present = Path::new("/proc/driver/nvidia/version").exists();
+                if nvidia_present && !nv_missing.load(Ordering::Relaxed) {
+                    let res = nvidia_rows();
+                    let failed = res.is_none();
+                    {
+                        let mut g = nv.lock().unwrap_or_else(|e| e.into_inner());
+                        g.rows.clear();
+                        match res {
+                            Some(rows) => {
+                                g.rows = rows;
+                                g.ok = true;
+                            }
+                            None => g.ok = false,
+                        }
+                    }
+                    sleep_stop(&stop, if failed { NV_FAIL_BACKOFF } else { NV_OK_PERIOD });
+                } else {
+                    {
+                        let mut g = nv.lock().unwrap_or_else(|e| e.into_inner());
+                        g.rows.clear();
+                        g.ok = false;
+                    }
+                    sleep_stop(&stop, Duration::from_secs(1));
+                }
+            });
+        }
+        Collector {
+            rows: Vec::with_capacity(64),
+            err: None,
+            hidden: 0,
+            scan: DrmScan::new(),
+            nv,
+            nv_missing,
+            stop,
+        }
     }
 
     pub fn error(&self) -> Option<&str> {
         self.err.as_deref()
     }
 
+    /// Processes whose `/proc/<pid>/fd` could not be read (other users,
+    /// hidepid) on the last tick.
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// Tell the background NVIDIA collector that nvsmi already reports
+    /// nvidia-smi as missing, so `pmon` is not spawned every 2 s for nothing.
+    pub fn set_nvidia_missing(&self, missing: bool) {
+        self.nv_missing.store(missing, Ordering::Relaxed);
+    }
+
     pub fn collect(&mut self) {
-        let (rows, source_ok) = collect_all();
-        self.rows = rows;
+        self.scan.begin_tick();
+        let nv_ok = {
+            let g = self.nv.lock().unwrap_or_else(|e| e.into_inner());
+            for r in &g.rows {
+                self.scan.add_nvidia(r);
+            }
+            g.ok
+        };
+        let drm_ok = self.scan.scan_drm();
+        self.scan.finish_tick(&mut self.rows);
+        self.hidden = self.scan.hidden;
+        let source_ok = nv_ok || drm_ok;
         self.err = if source_ok {
             None
         } else {
@@ -49,35 +147,44 @@ impl Collector {
         self.rows.clone()
     }
 
+    /// Fill a caller-owned buffer, reusing each existing slot's String.
     pub fn rows_into(&self, out: &mut Vec<Row>) {
-        out.clear();
-        out.extend(self.rows.iter().cloned());
+        let n = self.rows.len();
+        for i in 0..n {
+            let src = &self.rows[i];
+            if i < out.len() {
+                let dst = &mut out[i];
+                dst.pid = src.pid;
+                dst.label.clear();
+                dst.label.push_str(&src.label);
+                dst.dedicated = src.dedicated;
+                dst.shared = src.shared;
+            } else {
+                out.push(src.clone());
+            }
+        }
+        out.truncate(n);
     }
 }
 
-fn collect_all() -> (Vec<Row>, bool) {
-    let mut by_pid: HashMap<u32, Row> = HashMap::new();
-    let mut source_ok = false;
-
-    if let Some(nv_rows) = nvidia_rows() {
-        source_ok = true;
-        for r in nv_rows {
-            if let Some(pid) = r.pid {
-                by_pid.insert(pid, r);
-            }
-        }
+impl Drop for Collector {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
+}
 
-    let (drm_rows, drm_ok) = drm_rows();
-    source_ok |= drm_ok;
-    for r in drm_rows {
-        // Skip PIDs nvidia-smi already reported: never double-count a process.
-        if let Some(pid) = r.pid {
-            by_pid.entry(pid).or_insert(r);
+fn sleep_stop(stop: &AtomicBool, total: Duration) {
+    let deadline = Instant::now() + total;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
     }
-
-    (by_pid.into_values().collect(), source_ok)
 }
 
 /// NVIDIA rows via nvidia-smi. `None` = tool missing/failing (source unusable).
@@ -203,6 +310,9 @@ struct FdStat {
     client_key: String,
     dedicated: u64,
     shared: u64,
+    /// True for the NVIDIA DRM driver, whose VRAM is already reported by
+    /// nvidia-smi pmon for that PID (only its system/shared memory is new).
+    is_nvidia: bool,
 }
 
 /// Parse one DRM fdinfo blob. `drm-resident-<region>` is preferred;
@@ -211,14 +321,17 @@ struct FdStat {
 /// Device-local regions (`vram*`, `local*`, except `stolen-*`) are
 /// dedicated; everything else (gtt/system/cpu) counts as shared.
 fn parse_fdinfo(text: &str) -> Option<FdStat> {
-    let (mut is_drm, mut pdev, mut client) = (false, String::new(), String::new());
+    let (mut is_drm, mut is_nvidia, mut pdev, mut client) = (false, false, String::new(), String::new());
     let mut resident: Vec<(String, u64)> = Vec::new();
     let mut legacy: Vec<(String, u64)> = Vec::new();
     for line in text.lines() {
         let Some((key, val)) = line.split_once(':') else { continue };
         let (key, val) = (key.trim(), val.trim());
         match key {
-            "drm-driver" => is_drm = true,
+            "drm-driver" => {
+                is_drm = true;
+                is_nvidia = val == "nvidia";
+            }
             "drm-pdev" => pdev = val.to_string(),
             "drm-client-id" => client = val.to_string(),
             _ => {
@@ -255,86 +368,319 @@ fn parse_fdinfo(text: &str) -> Option<FdStat> {
     } else {
         format!("{pdev}\0{client}")
     };
-    Some(FdStat { client_key, dedicated, shared })
+    Some(FdStat { client_key, dedicated, shared, is_nvidia })
 }
 
-/// AMD/Intel/etc. rows from /proc fdinfo; `bool` = at least one DRM client
-/// with memory stats was seen (source usable even if currently all zero).
-fn drm_rows() -> (Vec<Row>, bool) {
-    let mut by_pid: HashMap<u32, Row> = HashMap::new();
-    let mut seen_clients: HashSet<(u32, String)> = HashSet::new();
-    let mut source_ok = false;
-    let Ok(proc_dir) = std::fs::read_dir("/proc") else { return (vec![], false) };
-    for entry in proc_dir.flatten() {
-        let Ok(pid) = entry.file_name().to_str().unwrap_or("").parse::<u32>() else { continue };
-        let fd_dir = format!("/proc/{pid}/fd");
-        let Ok(fds) = std::fs::read_dir(&fd_dir) else { continue };
-        for fd in fds.flatten() {
-            let Ok(target) = std::fs::read_link(fd.path()) else { continue };
-            if !target.to_string_lossy().starts_with("/dev/dri/") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_str().unwrap_or(""))) else { continue };
-            let Some(stat) = parse_fdinfo(&text) else { continue };
-            source_ok = true;
-            // dup()ed fds of one client report identical stats - count once.
-            // Clients without an id are counted per fd (cannot tell dup from
-            // separate opens; shortcut: may double-count dup'd legacy fds).
-            if !stat.client_key.is_empty() && !seen_clients.insert((pid, stat.client_key)) {
-                continue;
-            }
-            if stat.dedicated == 0 && stat.shared == 0 {
-                continue;
-            }
-            let e = by_pid.entry(pid).or_insert_with(|| Row {
-                pid: Some(pid),
-                label: proc_name(pid),
-                dedicated: 0,
-                shared: 0,
-            });
-            e.dedicated += stat.dedicated;
-            e.shared += stat.shared;
-        }
-    }
-    (by_pid.into_values().collect(), source_ok)
+/// Reusable state for the DRM `/proc` scan: maps, sets, path and fdinfo
+/// buffers all survive across ticks.
+struct DrmScan {
+    by_pid: HashMap<u32, Row>,
+    touched: HashSet<u32>,
+    nv_pids: HashSet<u32>,
+    seen_clients: HashSet<(u32, String)>,
+    dri_fds: HashMap<u32, Vec<String>>,
+    seen_pids: HashSet<u32>,
+    hidden: usize,
+    path: String,
+    dir_path: String,
+    fdinfo: String,
 }
 
-/// Display name for a pid: exe basename, falling back to comm (15-char cap).
-pub fn proc_name(pid: u32) -> String {
-    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-        if let Some(name) = exe.file_name() {
-            return name.to_string_lossy().into_owned();
+impl DrmScan {
+    fn new() -> Self {
+        DrmScan {
+            by_pid: HashMap::with_capacity(64),
+            touched: HashSet::with_capacity(64),
+            nv_pids: HashSet::with_capacity(32),
+            seen_clients: HashSet::with_capacity(64),
+            dri_fds: HashMap::with_capacity(64),
+            seen_pids: HashSet::with_capacity(256),
+            hidden: 0,
+            path: String::with_capacity(64),
+            dir_path: String::with_capacity(48),
+            fdinfo: String::with_capacity(512),
         }
     }
-    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+
+    fn begin_tick(&mut self) {
+        for r in self.by_pid.values_mut() {
+            r.dedicated = 0;
+            r.shared = 0;
+        }
+        self.touched.clear();
+        self.nv_pids.clear();
+        self.seen_clients.clear();
+        self.seen_pids.clear();
+        self.hidden = 0;
+    }
+
+    fn add_nvidia(&mut self, r: &Row) {
+        let Some(pid) = r.pid else { return };
+        self.nv_pids.insert(pid);
+        self.touched.insert(pid);
+        if !self.by_pid.contains_key(&pid) {
+            self.by_pid.insert(
+                pid,
+                Row { pid: Some(pid), label: String::new(), dedicated: 0, shared: 0 },
+            );
+        }
+        let e = self.by_pid.get_mut(&pid).unwrap();
+        if e.label.is_empty() {
+            e.label.push_str(&r.label);
+        }
+        e.dedicated += r.dedicated;
+        e.shared += r.shared;
+    }
+
+    /// Add one DRM client's memory to its PID's row, merging with any NVIDIA
+    /// pmon row for that PID. NVIDIA VRAM is not added twice when pmon
+    /// already reported the PID; NVIDIA system memory and other adapters
+    /// (hybrid GPUs) are merged in.
+    fn add_drm(&mut self, pid: u32, dedicated: u64, shared: u64, is_nvidia: bool) {
+        let ded = if is_nvidia && self.nv_pids.contains(&pid) { 0 } else { dedicated };
+        if ded == 0 && shared == 0 {
+            return;
+        }
+        self.touched.insert(pid);
+        if !self.by_pid.contains_key(&pid) {
+            let label = cached_proc_name(pid).map(|s| s.to_string()).unwrap_or_default();
+            self.by_pid.insert(
+                pid,
+                Row { pid: Some(pid), label, dedicated: 0, shared: 0 },
+            );
+        }
+        let e = self.by_pid.get_mut(&pid).unwrap();
+        e.dedicated += ded;
+        e.shared += shared;
+    }
+
+    /// Scan `/proc/<pid>/fd*` for DRM clients. Returns true if at least one
+    /// DRM client with memory stats was seen.
+    fn scan_drm(&mut self) -> bool {
+        let mut source_ok = false;
+        let Ok(proc_dir) = std::fs::read_dir("/proc") else { return false };
+        for entry in proc_dir.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            self.seen_pids.insert(pid);
+            self.dir_path.clear();
+            let _ = write!(self.dir_path, "/proc/{pid}/fd");
+            let fds = match std::fs::read_dir(&self.dir_path) {
+                Ok(d) => d,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        self.hidden += 1;
+                    }
+                    continue;
+                }
+            };
+            let mut old_fds = self.dri_fds.remove(&pid).unwrap_or_default();
+            let mut new_fds: Vec<String> = Vec::new();
+            for fd in fds.flatten() {
+                let fd_name_os = fd.file_name();
+                let Some(fd_name) = fd_name_os.to_str() else { continue };
+                let cached_pos = old_fds.iter().position(|s| s == fd_name);
+                if cached_pos.is_none() {
+                    // New fd since last tick: only now pay for readlink.
+                    self.path.clear();
+                    let _ = write!(self.path, "/proc/{pid}/fd/{fd_name}");
+                    let Ok(target) = std::fs::read_link(&self.path) else { continue };
+                    if !target.to_string_lossy().starts_with("/dev/dri/") {
+                        continue;
+                    }
+                }
+                self.path.clear();
+                let _ = write!(self.path, "/proc/{pid}/fdinfo/{fd_name}");
+                self.fdinfo.clear();
+                let read_ok = std::fs::File::open(&self.path)
+                    .and_then(|mut f| f.read_to_string(&mut self.fdinfo))
+                    .is_ok();
+                if !read_ok {
+                    continue;
+                }
+                let stat = parse_fdinfo(&self.fdinfo);
+                if stat.is_none() && cached_pos.is_some() {
+                    // A cached fd number may have been closed and reused for a
+                    // non-DRM file since last tick; revalidate its link before
+                    // keeping it in the cache.
+                    self.path.clear();
+                    let _ = write!(self.path, "/proc/{pid}/fd/{fd_name}");
+                    let still_dri = std::fs::read_link(&self.path)
+                        .map(|t| t.to_string_lossy().starts_with("/dev/dri/"))
+                        .unwrap_or(false);
+                    if !still_dri {
+                        continue;
+                    }
+                }
+                if let Some(pos) = cached_pos {
+                    new_fds.push(old_fds.swap_remove(pos));
+                } else {
+                    new_fds.push(fd_name.to_string());
+                }
+                let Some(stat) = stat else { continue };
+                source_ok = true;
+                // dup()ed fds of one client report identical stats - count once.
+                // Clients without an id are counted per fd (cannot tell dup from
+                // separate opens; shortcut: may double-count dup'd legacy fds).
+                if !stat.client_key.is_empty()
+                    && !self.seen_clients.insert((pid, stat.client_key))
+                {
+                    continue;
+                }
+                if stat.dedicated == 0 && stat.shared == 0 {
+                    continue;
+                }
+                self.add_drm(pid, stat.dedicated, stat.shared, stat.is_nvidia);
+            }
+            if !new_fds.is_empty() {
+                self.dri_fds.insert(pid, new_fds);
+            }
+        }
+        source_ok
+    }
+
+    /// Drop vanished PIDs, prune caches, and copy live rows into `rows`
+    /// reusing its slots and String buffers.
+    fn finish_tick(&mut self, rows: &mut Vec<Row>) {
+        let touched = &self.touched;
+        self.by_pid.retain(|pid, _| touched.contains(pid));
+        let seen = &self.seen_pids;
+        self.dri_fds.retain(|pid, _| seen.contains(pid));
+        let n = self.by_pid.len();
+        let mut i = 0usize;
+        for r in self.by_pid.values() {
+            if i < rows.len() {
+                let dst = &mut rows[i];
+                dst.pid = r.pid;
+                dst.label.clear();
+                dst.label.push_str(&r.label);
+                dst.dedicated = r.dedicated;
+                dst.shared = r.shared;
+            } else {
+                rows.push(r.clone());
+            }
+            i += 1;
+        }
+        rows.truncate(n);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cached process names (shared with linux_ram)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct NameCache {
+    names: HashMap<u32, (Option<Rc<str>>, Instant)>,
+    seen: HashSet<u32>,
+}
+
+thread_local! {
+    static NAME_CACHE: RefCell<NameCache> = RefCell::new(NameCache::default());
+}
+
+/// Resolve exe basename (fallback: comm). `None` for kernel threads (no
+/// `/proc/<pid>/exe`) and vanished/unreadable processes.
+fn resolve_proc_name(pid: u32) -> Option<Rc<str>> {
+    let mut path = String::with_capacity(24);
+    let _ = write!(path, "/proc/{pid}/exe");
+    match std::fs::read_link(&path) {
+        Ok(exe) => {
+            if let Some(name) = exe.file_name() {
+                return Some(Rc::from(name.to_string_lossy().as_ref()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Kernel threads have no exe link; other-user processes give
+            // PermissionDenied instead and fall back to comm below.
+            return None;
+        }
+        Err(_) => {}
+    }
+    path.clear();
+    let _ = write!(path, "/proc/{pid}/comm");
+    if let Ok(comm) = std::fs::read_to_string(&path) {
+        let comm = comm.trim();
+        if !comm.is_empty() {
+            return Some(Rc::from(comm));
+        }
+    }
+    None
+}
+
+/// Cached display name for a pid. Refreshed at most every `NAME_TTL` so an
+/// exec with the same PID is picked up, and stale PIDs are pruned by scans.
+pub fn cached_proc_name(pid: u32) -> Option<Rc<str>> {
+    NAME_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((v, at)) = c.names.get(&pid) {
+            if at.elapsed() < NAME_TTL {
+                return v.clone();
+            }
+        }
+        let v = resolve_proc_name(pid);
+        c.names.insert(pid, (v.clone(), Instant::now()));
+        v
+    })
+}
+
+/// Start a new scan pass; call `name_cache_mark_alive` for each live PID,
+/// then `name_cache_prune` at the end.
+pub fn name_cache_tick_begin() {
+    NAME_CACHE.with(|c| c.borrow_mut().seen.clear());
+}
+
+pub fn name_cache_mark_alive(pid: u32) {
+    NAME_CACHE.with(|c| {
+        c.borrow_mut().seen.insert(pid);
+    });
+}
+
+pub fn name_cache_prune() {
+    NAME_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let NameCache { names, seen } = &mut *c;
+        names.retain(|pid, _| seen.contains(pid));
+    });
 }
 
 /// Snapshot running processes as (pid, name) pairs, reusing Vec slots.
+/// Kernel threads (no exe link) are skipped.
 pub fn process_snapshot_into(out: &mut Vec<(u32, String)>) {
+    name_cache_tick_begin();
     let Ok(proc_dir) = std::fs::read_dir("/proc") else {
         out.clear();
+        name_cache_prune();
         return;
     };
     let mut n = 0usize;
     for entry in proc_dir.flatten() {
-        let Ok(pid) = entry.file_name().to_str().unwrap_or("").parse::<u32>() else { continue };
-        let name = proc_name(pid);
-        if name.is_empty() {
-            continue; // vanished mid-scan; do not shadow the row's own label
-        }
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        name_cache_mark_alive(pid);
+        let Some(name) = cached_proc_name(pid) else { continue };
         if n < out.len() {
             let slot = &mut out[n];
             slot.0 = pid;
             slot.1.clear();
             slot.1.push_str(&name);
         } else {
-            out.push((pid, name));
+            out.push((pid, name.to_string()));
         }
         n += 1;
     }
     out.truncate(n);
+    name_cache_prune();
 }
 
 #[cfg(test)]
@@ -352,6 +698,7 @@ mod tests {
         assert_eq!(s.dedicated, 2048 * 1024);
         assert_eq!(s.shared, 1024 * 1024);
         assert_eq!(s.client_key, "0000:0a:00.0\07");
+        assert!(!s.is_nvidia);
     }
 
     #[test]
@@ -362,6 +709,18 @@ mod tests {
         .unwrap();
         assert_eq!(s.dedicated, 5396348 * 1024);
         assert_eq!(s.shared, 312 * 1024);
+    }
+
+    #[test]
+    fn nvidia_driver_flagged() {
+        let s = parse_fdinfo(
+            "drm-driver:\tnvidia\ndrm-client-id:\t3\ndrm-pdev:\t0000:01:00.0\n\
+             drm-resident-vram:\t100 KiB\ndrm-resident-sysmem:\t20 KiB\n",
+        )
+        .unwrap();
+        assert!(s.is_nvidia);
+        assert_eq!(s.dedicated, 100 * 1024);
+        assert_eq!(s.shared, 20 * 1024);
     }
 
     #[test]
@@ -452,5 +811,47 @@ mod tests {
         assert_eq!(s.dedicated, 7 * 1024);
         assert_eq!(s.shared, 3 * 1024);
         assert_eq!(s.client_key, "0000:0a:00.0\09");
+    }
+
+    #[test]
+    fn hybrid_pid_merges_nvidia_and_other_gpu_memory() {
+        let mut scan = DrmScan::new();
+        scan.begin_tick();
+        scan.add_nvidia(&Row {
+            pid: Some(10),
+            label: "game".into(),
+            dedicated: 100,
+            shared: 0,
+        });
+        // AMD/Intel DRM memory for the same PID is added, not skipped.
+        scan.add_drm(10, 200, 50, false);
+        let r = &scan.by_pid[&10];
+        assert_eq!(r.dedicated, 300);
+        assert_eq!(r.shared, 50);
+        assert_eq!(r.label, "game");
+    }
+
+    #[test]
+    fn nvidia_drm_adds_shared_without_double_counting_vram() {
+        let mut scan = DrmScan::new();
+        scan.begin_tick();
+        scan.add_nvidia(&Row {
+            pid: Some(10),
+            label: "game".into(),
+            dedicated: 100,
+            shared: 0,
+        });
+        scan.add_drm(10, 100, 30, true);
+        let r = &scan.by_pid[&10];
+        assert_eq!(r.dedicated, 100);
+        assert_eq!(r.shared, 30);
+
+        // Without a pmon row, NVIDIA DRM stats are kept in full.
+        let mut scan = DrmScan::new();
+        scan.begin_tick();
+        scan.add_drm(20, 100, 30, true);
+        let r = &scan.by_pid[&20];
+        assert_eq!(r.dedicated, 100);
+        assert_eq!(r.shared, 30);
     }
 }
