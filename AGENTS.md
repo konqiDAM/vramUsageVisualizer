@@ -35,7 +35,7 @@ APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
 | `src/nvsmi.rs` | NVIDIA-only extras (util %, temp) by shelling out to `nvidia-smi` |
 | `src/ram.rs` | System RAM per process via Toolhelp32 snapshot + psapi `GetProcessMemoryInfo`; totals via `GlobalMemoryStatusEx` |
 | `build.rs` | Embeds `assets/app.ico` into the exe via `winres` |
-| `assets/make_icon.py` | Regenerates the .ico (PIL) |
+| `assets/make_icon.ps1` | Regenerates `app.ico` (16–256 px) + `icon_64.rgba` from `app_preview.png` (System.Drawing) |
 
 ## Conventions
 
@@ -55,8 +55,8 @@ APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
   show the error as a colored label instead.
 - The window icon comes from `assets/icon_64.rgba` (64x64, straight-alpha RGBA
   converted from `assets/app_preview.png`) via `ViewportBuilder::with_icon`;
-  eframe ignores the exe icon resource for the title bar. Replace the `.rgba`
-  whenever `app_preview.png` changes.
+  eframe ignores the exe icon resource for the title bar. After changing
+  `app_preview.png`, run `assets/make_icon.ps1` to refresh both files.
 
 ## Workflow
 
