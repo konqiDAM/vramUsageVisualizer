@@ -64,7 +64,9 @@ APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
 - No test framework — verify with `vram-usage-visualizer.exe --once` and by
   launching the GUI and watching the refresh loop.
 - **Every verified change ships**: once a code change builds and passes
-  verification, bump `version` in `Cargo.toml`, commit, and push to `main` in the
+  verification, bump `version` in `Cargo.toml` and stage the matching
+  `Cargo.lock` root-version update in the same commit (CI builds with
+  `--locked`; splitting them fails the build), commit, and push to `main` in the
   same session. Do not leave verified work uncommitted or unpushed.
 - **Releasing**: CI cuts and pushes the `vX.Y.Z` tag on any `Cargo.toml` version
   change on `main`, builds on `windows-latest`, and attaches the exe to a GitHub
