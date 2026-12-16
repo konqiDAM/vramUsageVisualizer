@@ -53,6 +53,10 @@ APIs are called via raw FFI (`#[link]` + `extern "system"`). Keep it that way.
   independent when adding columns.
 - Graceful degradation: missing nvidia-smi or a PDH error must never crash the app;
   show the error as a colored label instead.
+- The window icon comes from `assets/icon_64.rgba` (64x64, straight-alpha RGBA
+  converted from `assets/app_preview.png`) via `ViewportBuilder::with_icon`;
+  eframe ignores the exe icon resource for the title bar. Replace the `.rgba`
+  whenever `app_preview.png` changes.
 
 ## Workflow
 

@@ -71,7 +71,14 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([620.0, 360.0])
-            .with_title("VRAM Usage Visualizer"),
+            .with_title("VRAM Usage Visualizer")
+            // eframe otherwise installs its own default window icon, ignoring the
+            // exe's embedded resource. 64x64 straight-alpha RGBA from app_preview.png.
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }),
         ..Default::default()
     };
     eframe::run_native("vram-usage-visualizer", opts, Box::new(|_| Ok(Box::new(app))))
