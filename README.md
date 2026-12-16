@@ -1,8 +1,5 @@
 # VRAM Usage Visualizer
 
-![VRAM tab](assets/screenshot-gpu.png)
-![RAM tab](assets/screenshot-ram.png)
-
 A lightweight, real-time viewer for **per-process GPU memory usage** on Windows
 and Linux. Built with Rust + [egui](https://github.com/emilk/egui) — a single
 small native window, no web stack, no telemetry.
@@ -28,6 +25,13 @@ what?"* — so you know what to close before loading a big model.
 - NVIDIA extras when `nvidia-smi` is present: memory used/total, utilization,
   temperature
 - 1-second refresh when focused (4 seconds when unfocused), tiny footprint
+
+<table>
+  <tr>
+    <td><img src="assets/screenshot-gpu.png" alt="VRAM tab" width="420"></td>
+    <td><img src="assets/screenshot-ram.png" alt="RAM tab" width="420"></td>
+  </tr>
+</table>
 
 ## Install
 
